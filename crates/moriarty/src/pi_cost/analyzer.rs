@@ -8,11 +8,8 @@ use crate::cost_report::{
     CostComponents, DateTimezone, MetricComponents, MetricTotal, ReportMode, ReportTotals,
     TimeRangeFilter, TokenCounts,
 };
-use cost_analyzer::{
-    AnalyzableLog, LineWithCost, LlmCost, TokenType, analyze_directory as cost_analyze_directory,
-    logs::pi_billable_usage,
-};
-use pi_logs::{PiLogLine, RoleMessage};
+use cost_analyzer::{LineWithCost, LlmCost, analyze_directory as cost_analyze_directory};
+use pi_logs::PiLogLine;
 
 #[derive(Debug, Default)]
 pub struct AnalysisResult {
@@ -95,42 +92,21 @@ fn cost_components_from_llm_cost(cost: &LlmCost) -> miette::Result<CostComponent
     ))
 }
 
-fn required_token_count(
-    line: &LineWithCost<PiLogLine>,
-    token_type: TokenType,
-    component_name: &str,
-) -> miette::Result<u64> {
-    line.log.token_count(token_type).ok_or_else(|| {
-        miette::miette!(
-            "Pi billable line '{}' for model '{}' is missing {component_name} token usage.",
-            line.id,
-            line.model.model,
-        )
-    })
-}
-
-fn token_counts_from_line(line: &LineWithCost<PiLogLine>) -> miette::Result<TokenCounts> {
-    Ok(TokenCounts::new(
-        required_token_count(line, TokenType::Input, "input")?,
-        required_token_count(line, TokenType::Output, "output")?,
-        required_token_count(line, TokenType::CacheWrite, "cache-write")?,
-        required_token_count(line, TokenType::CacheRead, "cache-read")?,
-    ))
-}
-
 fn metric_components(
     line: &LineWithCost<PiLogLine>,
     report_mode: ReportMode,
 ) -> miette::Result<MetricComponents> {
-    let agent_turns = u64::from(matches!(
-        line.log.as_ref(),
-        PiLogLine::Message(message) if matches!(&message.message, RoleMessage::Assistant(_))
-    ));
+    let usage = &line.usage.recorded;
     Ok(match report_mode {
         ReportMode::Cost => MetricComponents::from(cost_components_from_llm_cost(&line.cost)?),
-        ReportMode::Tokens => MetricComponents::from(token_counts_from_line(line)?),
+        ReportMode::Tokens => MetricComponents::from(TokenCounts::new(
+            usage.input,
+            usage.output,
+            usage.cache_write,
+            usage.cache_read,
+        )),
     }
-    .with_agent_turns(agent_turns))
+    .with_agent_turns(u64::from(line.usage.is_agent_turn)))
 }
 
 async fn load_billable_lines(
@@ -160,9 +136,7 @@ fn estimate_zero_cost(
     line: &mut LineWithCost<PiLogLine>,
     catalog: &mut Option<PricingCatalog>,
 ) -> miette::Result<()> {
-    let Some(usage) = pi_billable_usage(&line.log) else {
-        return Ok(());
-    };
+    let usage = &line.usage.recorded;
     // Nonzero recorded charges remain authoritative, even if the provider's
     // total differs from its component estimates. Reasoning is part of output.
     // cacheWrite1h is a subset of cacheWrite, not extra billable usage.

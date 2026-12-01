@@ -106,10 +106,12 @@ Generic cost-analysis library.
   wherever they occur because neither schema contains billable model responses, and pi's pi-subagents
   `<runId>_<agent>_transcript.jsonl` artifact archives because they use a separate `recordType` envelope while
   duplicating the billable turns already logged to each child run's own `session.jsonl`
-- Core abstractions: `AnalyzableLog` for pluggable log formats, `LlmCost` for input/cache/output cost breakdowns,
-  `TokenType` plus `AnalyzableLog::token_count(...) -> Option<u64>` for raw token extraction, `LineWithCost` for
-  normalized billable entries, and `AnalysisResult` for returning those deduplicated lines alongside a partial-failure
-  flag
+- Each source runs at most four blocking file tasks at once. Each reads JSONL into a reusable line buffer and fully
+  parses each nonblank record. Only billable metadata and adapter-specific usage are retained; a file contributes
+  nothing until it reaches EOF without a read or parse error. Date filtering still follows cross-file deduplication.
+- `AnalyzableLog::billing()` returns the component costs (`LlmCost`) and the format's associated `Usage` together.
+  `LineWithCost` retains Claude token counts or pi's recorded usage and assistant-turn flag, not the original message.
+  `AnalysisResult` returns the deduplicated entries and a partial-failure flag.
 - Concrete implementations currently support `pi_logs::PiLogLine` and `claude_logs::LogLine`. Claude log costs are
   calculated in `cost_analyzer` with local Decimal-based Claude pricing helpers (`ClaudeModelPricing::for_model`) that
   consume `&claude_logs::Model`; the family enum itself lives in `claude_logs` so the parser and pricing layer agree on
@@ -125,15 +127,14 @@ Generic cost-analysis library.
   [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing). `ModelFamily::Fable` compares the full
   parsed `ModelVersion` against 5.1 to pick FABLE (Fable 5 and versionless ids) or FABLE_5_1 (5.1 and later, which
   differs only in its reduced cache-read rate).
-- `moriarty::api_pricing` and `moriarty::pi_cost` both delegate all log loading, deduplication, pricing, and raw token
-  extraction to this crate; the backends only bucket the returned billable lines into cost or token report rows
+- Both report backends read raw counts from `LineWithCost::usage`. Claude uses its priced token counts; pi uses the
+  recorded usage, including the 1-hour cache-write count when estimating zero-cost records.
 - `LineWithCost.session_id` is normalized during parsing so backends can group by conversation without re-reading log
   files; Claude assistant lines provide it inline and pi logs inherit it from the file's `SessionLine`
 - `AnalyzableLog::active_model()` (default: the line's own `model()`) reports the model a line establishes as active for
   subsequent lines in the same file; `reader::parse_file` threads the most recent non-`None` value alongside
   `session_id`. A billable line that carries no model of its own — a pi compaction/branch-summary summarization cost,
-  which records no provider/model — is attributed to that active model via `LineWithCost::from_log`'s fallback
-  (`log.model().or(active_model)`), so it folds into whatever model was current when it ran. `PiLogLine` overrides
+  which records no provider/model — falls back to the model that was active when it ran. `PiLogLine` overrides
   `active_model()` so an explicit `model_change` (which carries no cost) also updates the active model, matching the
   user's model at that point even mid-session. `LineWithCost::parse` (single-line, no file context) passes no active
   model, so a model-less billable line parsed in isolation is not attributed. If such a line appears in a file before

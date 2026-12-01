@@ -1,13 +1,15 @@
 use std::{
     cmp::Ordering,
     collections::{HashMap, hash_map::Entry},
+    fs::File,
+    io::{self, BufRead, BufReader},
     path::{Path, PathBuf},
 };
 
 use async_walkdir::WalkDir;
 use futures::StreamExt;
 use miette::{Context, IntoDiagnostic};
-use tokio::{fs::read_to_string, sync::mpsc};
+use tokio::{sync::mpsc, task::spawn_blocking};
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::{Level, event};
 
@@ -143,10 +145,8 @@ fn log_dropped_unattributed_cost(path: &Path, line_number: usize) {
     );
 }
 
-async fn read_file_contents(path: &Path) -> miette::Result<String> {
-    let contents = read_to_string(path).await;
-
-    contents
+fn check_read<T>(path: &Path, result: io::Result<T>) -> miette::Result<T> {
+    result
         .into_diagnostic()
         .context("failed to read file")
         .inspect_err(|error| log_read_file_error(path, error))
@@ -163,17 +163,24 @@ fn parse_log_line<LogType: AnalyzableLog>(
 async fn parse_file<LogType: AnalyzableLog>(
     path: PathBuf,
 ) -> miette::Result<Vec<LineWithCost<LogType>>> {
-    let contents = read_file_contents(&path).await?;
-
-    // Spawning and immediately awaiting looks unusual, but it keeps CPU-heavy JSON parsing on
-    // executor worker threads. Without this, `buffer_unordered` would still overlap file reads,
-    // but each parse would run inline and effectively serialize the decoding work.
-    tokio::spawn(async move {
+    spawn_blocking(move || {
+        let file = check_read(&path, File::open(&path))?;
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        // Unlike BufRead::lines(), read_line reuses the allocation across transcript records.
+        let mut buffer = String::new();
         let mut output = Vec::new();
         let mut current_session_id: Option<String> = None;
         let mut current_model: Option<LogType::ModelId> = None;
 
-        for (line_number, line) in contents.lines().enumerate() {
+        for line_number in 1.. {
+            buffer.clear();
+            if check_read(&path, reader.read_line(&mut buffer))? == 0 {
+                break;
+            }
+            let line = buffer
+                .strip_suffix("\r\n")
+                .or_else(|| buffer.strip_suffix('\n'))
+                .unwrap_or(&buffer);
             if line.trim().is_empty() {
                 continue;
             }
@@ -181,7 +188,7 @@ async fn parse_file<LogType: AnalyzableLog>(
             // Propagating (rather than skipping the line) discards the whole file by design (see
             // `analyze_directory`): an unrecognized log shape surfaces as a partial-failure warning
             // instead of silently undercounting cost, so the parser gets updated to model it.
-            let log = parse_log_line::<LogType>(&path, line_number + 1, line)?;
+            let log = parse_log_line::<LogType>(&path, line_number, line)?;
 
             if let Some(session_id) = log.session_id() {
                 current_session_id = Some(session_id);
@@ -194,19 +201,18 @@ async fn parse_file<LogType: AnalyzableLog>(
                 current_model = Some(model);
             }
 
-            // A billable line with no model of its own is only droppable before
-            // any model has been established (`current_model` is still `None`);
-            // once one exists it becomes the fallback. Gate on `current_model`
-            // first so the common already-attributed path skips the extra calls.
-            let unattributed_cost =
-                current_model.is_none() && log.cost().is_some() && log.model().is_none();
-
-            if let Some(line_with_cost) =
-                LineWithCost::from_log(log, current_session_id.clone(), current_model.clone())
-            {
-                output.push(line_with_cost);
-            } else if unattributed_cost {
-                log_dropped_unattributed_cost(&path, line_number + 1);
+            let Some(billing) = log.billing() else {
+                continue;
+            };
+            if let Some(line) = LineWithCost::from_billing(
+                &log,
+                current_session_id.as_deref(),
+                current_model.as_ref(),
+                billing,
+            ) {
+                output.push(line);
+            } else {
+                log_dropped_unattributed_cost(&path, line_number);
             }
         }
 
@@ -299,7 +305,7 @@ mod tests {
     use std::{collections::HashSet, path::Path};
 
     use chrono::{DateTime, TimeZone, Utc};
-    use rust_decimal::{Decimal, prelude::ToPrimitive};
+    use rust_decimal::Decimal;
     use serde::Deserialize;
     use serde_json::json;
     use tempfile::TempDir;
@@ -310,9 +316,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        logs::{
-            ClaudeModelPricing, ClaudeTokenCounts, LlmCost, PiModel, TokenType, parse_json_line,
-        },
+        logs::{ClaudeModelPricing, ClaudeTokenCounts, LlmCost, PiModel, parse_json_line},
         test_support::{
             CLAUDE_SESSION_ID, CLAUDE_TIMESTAMP, claude_assistant_json, claude_usage_json,
         },
@@ -331,22 +335,18 @@ mod tests {
         type LogId = String;
         type ModelId = String;
 
-        fn cost(&self) -> Option<LlmCost> {
-            Some(LlmCost {
-                input: self.input_cost,
-                cache_write: Decimal::ZERO,
-                cache_read: Decimal::ZERO,
-                output: Decimal::ZERO,
-            })
-        }
+        type Usage = ();
 
-        fn token_count(&self, token_type: crate::logs::TokenType) -> Option<u64> {
-            match token_type {
-                crate::logs::TokenType::Input => self.input_cost.to_u64(),
-                crate::logs::TokenType::Output
-                | crate::logs::TokenType::CacheWrite
-                | crate::logs::TokenType::CacheRead => Some(0),
-            }
+        fn billing(&self) -> Option<(LlmCost, ())> {
+            Some((
+                LlmCost {
+                    input: self.input_cost,
+                    cache_write: Decimal::ZERO,
+                    cache_read: Decimal::ZERO,
+                    output: Decimal::ZERO,
+                },
+                (),
+            ))
         }
 
         fn timestamp(&self) -> DateTime<Utc> {
@@ -546,19 +546,7 @@ mod tests {
             input_cost,
         };
 
-        LineWithCost {
-            id: log.id.clone(),
-            model: log.model.clone(),
-            timestamp,
-            session_id: None,
-            log: Box::new(log),
-            cost: LlmCost {
-                input: input_cost,
-                cache_write: Decimal::ZERO,
-                cache_read: Decimal::ZERO,
-                output: Decimal::ZERO,
-            },
-        }
+        LineWithCost::from_log(&log, None, None).unwrap()
     }
 
     fn temp_dir() -> TempDir {
@@ -931,7 +919,7 @@ mod tests {
         assert_eq!(auxiliary.model.model, "z-ai/glm-5.3-flash");
         assert_eq!(auxiliary.session_id.as_deref(), Some(PI_SESSION_ID));
         assert_eq!(auxiliary.cost.total(), Decimal::new(10, 0));
-        assert_eq!(auxiliary.log.token_count(TokenType::CacheRead), Some(2));
+        assert_eq!(auxiliary.usage.recorded.cache_read, 2);
         assert_eq!(line_by_id(&lines, "cmp1").model, sonnet_model());
         assert_eq!(line_by_id(&lines, "bs1").model, sonnet_model());
     }
@@ -1315,6 +1303,33 @@ mod tests {
         .await;
 
         assert_empty_success(&result);
+    }
+
+    #[tokio::test]
+    async fn analyze_directory_handles_records_larger_than_the_read_buffer() {
+        let id = "é".repeat(96 * 1024);
+        let result =
+            analyze_with_files(&[file("large.jsonl", log_entry(&id, CLAUDE_TIMESTAMP, "3"))]).await;
+        assert!(!result.had_errors);
+        assert_single_result_line(&result, &id, 3);
+    }
+
+    #[tokio::test]
+    async fn late_invalid_utf8_discards_only_the_unreadable_file() {
+        let dir = temp_dir();
+        let mut invalid = log_entry("discard-me", CLAUDE_TIMESTAMP, "7").into_bytes();
+        invalid.extend_from_slice(b"\n\xff");
+        write(dir.path().join("bad.jsonl"), invalid).await.unwrap();
+        write(
+            dir.path().join("valid.jsonl"),
+            log_entry("keep-me", CLAUDE_TIMESTAMP, "3"),
+        )
+        .await
+        .unwrap();
+
+        let result = analyze_directory::<MockLog>(dir.path().to_owned()).await;
+        assert!(result.had_errors);
+        assert_single_result_line(&result, "keep-me", 3);
     }
 
     #[tokio::test]

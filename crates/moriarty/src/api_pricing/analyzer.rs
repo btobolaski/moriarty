@@ -10,7 +10,7 @@ use crate::cost_report::{
 };
 use claude_logs::{LogLine, Model};
 use cost_analyzer::{
-    AnalyzableLog, LineWithCost, LlmCost, TokenType, analyze_directory as cost_analyze_directory,
+    LineWithCost, LlmCost, TokenType, analyze_directory as cost_analyze_directory,
 };
 
 /// `had_errors` is propagated from `cost_analyzer::analyze_directory` so the
@@ -101,36 +101,18 @@ fn cost_components_from_llm_cost(cost: &LlmCost) -> miette::Result<CostComponent
     ))
 }
 
-fn required_token_count(
-    line: &LineWithCost<LogLine>,
-    token_type: TokenType,
-    component_name: &str,
-) -> miette::Result<u64> {
-    line.log.token_count(token_type).ok_or_else(|| {
-        miette::miette!(
-            "Claude billable line '{}' for model '{}' is missing {component_name} token usage.",
-            line.id,
-            line.model,
-        )
-    })
-}
-
-fn token_counts_from_line(line: &LineWithCost<LogLine>) -> miette::Result<TokenCounts> {
-    Ok(TokenCounts::new(
-        required_token_count(line, TokenType::Input, "input")?,
-        required_token_count(line, TokenType::Output, "output")?,
-        required_token_count(line, TokenType::CacheWrite, "cache-write")?,
-        required_token_count(line, TokenType::CacheRead, "cache-read")?,
-    ))
-}
-
 fn metric_components(
     line: &LineWithCost<LogLine>,
     report_mode: ReportMode,
 ) -> miette::Result<MetricComponents> {
     Ok(match report_mode {
         ReportMode::Cost => MetricComponents::from(cost_components_from_llm_cost(&line.cost)?),
-        ReportMode::Tokens => MetricComponents::from(token_counts_from_line(line)?),
+        ReportMode::Tokens => MetricComponents::from(TokenCounts::new(
+            line.usage.token_count(TokenType::Input),
+            line.usage.token_count(TokenType::Output),
+            line.usage.token_count(TokenType::CacheWrite),
+            line.usage.token_count(TokenType::CacheRead),
+        )),
     }
     .with_agent_turns(1))
 }

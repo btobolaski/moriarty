@@ -81,11 +81,13 @@ pub trait AnalyzableLog: std::fmt::Debug + Clone + Send + Sync + 'static {
     type LogId: Identifier;
     type ModelId: Identifier;
 
-    /// cost returns `Option<LlmCost>` because not all entries in the log have a cost i.e. entries from users
-    fn cost(&self) -> Option<LlmCost>;
-    /// Returns the per-component token count when the parsed log line carries
-    /// assistant usage metadata.
-    fn token_count(&self, token_type: TokenType) -> Option<u64>;
+    /// Must retain the token counts and pricing inputs reports need after the parsed record is dropped.
+    type Usage: fmt::Debug + Clone + Send + Sync;
+
+    /// Non-billable records (and Claude usage with no applicable price) contribute no entry.
+    /// A recorded zero cost is still billable when the record carries usage.
+    fn billing(&self) -> Option<(LlmCost, Self::Usage)>;
+
     fn timestamp(&self) -> DateTime<Utc>;
     fn identifier(&self) -> Self::LogId;
     /// model is only set on messages from the LLM so, this returns option
@@ -122,7 +124,7 @@ where
     pub model: Log::ModelId,
     pub timestamp: DateTime<Utc>,
     pub session_id: Option<String>,
-    pub log: Box<Log>,
+    pub usage: Log::Usage,
     pub cost: LlmCost,
 }
 
@@ -136,21 +138,28 @@ where
     /// compaction summary, whose log line records cost but no provider/model);
     /// a line with its own `model()` ignores it.
     pub fn from_log(
-        log: Log,
-        session_id: Option<String>,
-        active_model: Option<Log::ModelId>,
+        log: &Log,
+        session_id: Option<&str>,
+        active_model: Option<&Log::ModelId>,
     ) -> Option<Self> {
-        match (log.cost(), log.model().or(active_model)) {
-            (Some(cost), Some(model)) => Some(Self {
-                id: log.identifier(),
-                model,
-                cost,
-                timestamp: log.timestamp(),
-                session_id,
-                log: Box::new(log),
-            }),
-            _ => None,
-        }
+        Self::from_billing(log, session_id, active_model, log.billing()?)
+    }
+
+    /// Once billing is known, only a missing model can prevent attribution.
+    pub(crate) fn from_billing(
+        log: &Log,
+        session_id: Option<&str>,
+        active_model: Option<&Log::ModelId>,
+        (cost, usage): (LlmCost, Log::Usage),
+    ) -> Option<Self> {
+        Some(Self {
+            id: log.identifier(),
+            model: log.model().or_else(|| active_model.cloned())?,
+            timestamp: log.timestamp(),
+            session_id: session_id.map(str::to_owned),
+            usage,
+            cost,
+        })
     }
 
     pub fn parse(value: &str) -> miette::Result<Option<Self>> {
@@ -158,7 +167,7 @@ where
         let session_id = log.session_id();
         // Single-line parse has no preceding-line context to establish an active
         // model, so a line without its own model is not attributed.
-        Ok(Self::from_log(log, session_id, None))
+        Ok(Self::from_log(&log, session_id.as_deref(), None))
     }
 }
 
@@ -350,25 +359,16 @@ fn claude_token_counts_from_usage(usage: &ClaudeAssistantUsage) -> ClaudeTokenCo
     }
 }
 
-fn token_count_from_claude_usage(
-    usage: &ClaudeAssistantUsage,
-    token_type: TokenType,
-) -> Option<u64> {
-    let counts = claude_token_counts_from_usage(usage);
-    match token_type {
-        TokenType::Input => counts.input_tokens.try_into().ok(),
-        TokenType::Output => counts.output_tokens.try_into().ok(),
-        TokenType::CacheWrite => counts.cache_write_tokens.try_into().ok(),
-        TokenType::CacheRead => counts.cache_read_tokens.try_into().ok(),
-    }
-}
-
-fn token_count_from_pi_usage(usage: &PiAssistantUsage, token_type: TokenType) -> Option<u64> {
-    match token_type {
-        TokenType::Input => Some(usage.input),
-        TokenType::Output => Some(usage.output),
-        TokenType::CacheWrite => Some(usage.cache_write),
-        TokenType::CacheRead => Some(usage.cache_read),
+impl ClaudeTokenCounts {
+    /// The 1-hour cache-write subset is already included in `CacheWrite`.
+    pub fn token_count(&self, token_type: TokenType) -> u64 {
+        let count = match token_type {
+            TokenType::Input => self.input_tokens,
+            TokenType::Output => self.output_tokens,
+            TokenType::CacheWrite => self.cache_write_tokens,
+            TokenType::CacheRead => self.cache_read_tokens,
+        };
+        count as u64
     }
 }
 
@@ -397,7 +397,7 @@ fn claude_assistant_identifier(assistant: &ClaudeAssistantLogLine) -> String {
 /// Sentinel timestamp returned by Claude log variants that do not carry a real timestamp.
 ///
 /// `UNIX_EPOCH` is safe here because every variant routed to this helper is non-billable:
-/// `cost()` and `model()` both return `None`, so the sentinel never appears in `LineWithCost`.
+/// `billing()` returns `None`, so the sentinel never appears in `LineWithCost`.
 /// New billable variants must provide a real timestamp instead of using this helper.
 fn claude_timestamp_sentinel() -> DateTime<Utc> {
     DateTime::<Utc>::UNIX_EPOCH
@@ -482,19 +482,16 @@ fn claude_system_identifier(system: &ClaudeSystemLogLine) -> String {
 impl AnalyzableLog for ClaudeLogLine {
     type LogId = String;
     type ModelId = ClaudeModel;
+    type Usage = ClaudeTokenCounts;
 
-    fn cost(&self) -> Option<LlmCost> {
+    fn billing(&self) -> Option<(LlmCost, Self::Usage)> {
         let (assistant, pricing) = priced_claude_assistant(self)?;
         let token_counts = claude_token_counts_from_usage(&assistant.message.usage);
-        pricing
+        let cost = pricing
             .calculate_cost(&token_counts)
             .inspect_err(|error| error!(%error, "invalid Claude token counts"))
-            .ok()
-    }
-
-    fn token_count(&self, token_type: TokenType) -> Option<u64> {
-        let assistant = claude_assistant_line(self)?;
-        token_count_from_claude_usage(&assistant.message.usage, token_type)
+            .ok()?;
+        Some((cost, token_counts))
     }
 
     fn timestamp(&self) -> DateTime<Utc> {
@@ -648,7 +645,7 @@ fn pi_assistant_message(line: &PiLogLine) -> Option<&AssistantMessage> {
 
 /// Summaries need the reader's active-model fallback; auxiliary usage instead
 /// carries its own model and must not change the conversation's active model.
-pub fn pi_billable_usage(line: &PiLogLine) -> Option<&PiAssistantUsage> {
+fn pi_billable_usage(line: &PiLogLine) -> Option<&PiAssistantUsage> {
     match line {
         PiLogLine::Usage(usage) => Some(&usage.usage),
         PiLogLine::Compaction(compaction) => compaction.usage.as_ref(),
@@ -666,16 +663,28 @@ fn llm_cost_from_pi_usage(usage: &PiAssistantUsage) -> LlmCost {
     }
 }
 
+/// Pi reports need the original usage even when a catalog estimate replaces the recorded cost.
+#[derive(Debug, Clone)]
+pub struct PiUsage {
+    pub recorded: PiAssistantUsage,
+    /// Summaries and auxiliary calls are billable but aren't assistant turns.
+    pub is_agent_turn: bool,
+}
+
 impl AnalyzableLog for PiLogLine {
     type LogId = String;
     type ModelId = PiModel;
+    type Usage = PiUsage;
 
-    fn cost(&self) -> Option<LlmCost> {
-        pi_billable_usage(self).map(llm_cost_from_pi_usage)
-    }
-
-    fn token_count(&self, token_type: TokenType) -> Option<u64> {
-        token_count_from_pi_usage(pi_billable_usage(self)?, token_type)
+    fn billing(&self) -> Option<(LlmCost, PiUsage)> {
+        let usage = pi_billable_usage(self)?;
+        Some((
+            llm_cost_from_pi_usage(usage),
+            PiUsage {
+                recorded: usage.clone(),
+                is_agent_turn: pi_assistant_message(self).is_some(),
+            },
+        ))
     }
 
     fn identifier(&self) -> String {
@@ -1599,7 +1608,7 @@ mod tests {
 
         assert_eq!(line.identifier(), expected_id, "case {name}");
         assert_eq!(line.timestamp(), expected_timestamp, "case {name}");
-        assert!(line.cost().is_none(), "case {name}");
+        assert!(line.billing().is_none(), "case {name}");
         assert!(line.model().is_none(), "case {name}");
         assert_claude_line_with_cost_is_none(&value);
     }
@@ -1706,12 +1715,8 @@ mod tests {
         for value in [compaction_json(), branch_summary_json()] {
             let line = parse_pi_log(value);
 
-            assert!(line.cost().is_none());
+            assert!(line.billing().is_none());
             assert!(line.model().is_none());
-            assert!(line.token_count(TokenType::Input).is_none());
-            assert!(line.token_count(TokenType::Output).is_none());
-            assert!(line.token_count(TokenType::CacheWrite).is_none());
-            assert!(line.token_count(TokenType::CacheRead).is_none());
         }
     }
 
@@ -1726,7 +1731,7 @@ mod tests {
             // Assert each cost component, not just the total: the fixture's
             // unequal input (4) and output (3) would let an input/output swap in
             // `llm_cost_from_pi_usage` still sum to 7 and pass a total-only check.
-            let cost = line.cost().expect("usage present");
+            let (cost, usage) = line.billing().expect("usage present");
             assert_eq!(cost.input, Decimal::new(4, 0));
             assert_eq!(cost.output, Decimal::new(3, 0));
             assert_eq!(cost.cache_read, Decimal::ZERO);
@@ -1736,10 +1741,11 @@ mod tests {
             // attribution is left to the reader's active-model fallback.
             assert!(line.model().is_none());
             assert!(line.active_model().is_none());
-            assert_eq!(line.token_count(TokenType::Input), Some(4));
-            assert_eq!(line.token_count(TokenType::Output), Some(3));
-            assert_eq!(line.token_count(TokenType::CacheWrite), Some(0));
-            assert_eq!(line.token_count(TokenType::CacheRead), Some(0));
+            assert!(!usage.is_agent_turn);
+            assert_eq!(usage.recorded.input, 4);
+            assert_eq!(usage.recorded.output, 3);
+            assert_eq!(usage.recorded.cache_write, 0);
+            assert_eq!(usage.recorded.cache_read, 0);
         }
     }
 
@@ -1781,12 +1787,10 @@ mod tests {
         type LogId = String;
         type ModelId = String;
 
-        fn cost(&self) -> Option<LlmCost> {
-            self.cost
-        }
+        type Usage = ();
 
-        fn token_count(&self, _token_type: TokenType) -> Option<u64> {
-            Some(0)
+        fn billing(&self) -> Option<(LlmCost, ())> {
+            self.cost.map(|cost| (cost, ()))
         }
 
         fn identifier(&self) -> Self::LogId {
@@ -1875,7 +1879,7 @@ mod tests {
 
             assert_eq!(line.identifier(), expected_id);
             assert_eq!(line.timestamp(), timestamp());
-            assert_eq!(line.cost().is_some(), expect_cost);
+            assert_eq!(line.billing().is_some(), expect_cost);
             assert_eq!(line.model().is_some(), expect_model);
             assert_eq!(line.session_id().as_deref(), expected_session_id);
         }
@@ -2017,7 +2021,7 @@ mod tests {
                     (TokenType::CacheWrite, 1_000_000),
                     (TokenType::CacheRead, 17),
                 ] {
-                    assert_eq!(parsed.log.token_count(token_type), Some(expected_count));
+                    assert_eq!(parsed.usage.token_count(token_type), expected_count);
                 }
             }
         }
@@ -2048,8 +2052,8 @@ mod tests {
             );
             let parsed = parse_claude_line_with_cost(value);
             assert_eq!(
-                parsed.log.token_count(TokenType::CacheWrite),
-                Some(total as u64)
+                parsed.usage.token_count(TokenType::CacheWrite),
+                total as u64
             );
             assert_eq!(
                 parsed.cost.cache_write,
@@ -2150,15 +2154,6 @@ mod tests {
 
     fn assert_claude_non_billable_case(case: ClaudeNonBillableCase) {
         let value = (case.value)();
-        let line = parse_claude_log(value.clone());
-        for token_type in [
-            TokenType::Input,
-            TokenType::Output,
-            TokenType::CacheWrite,
-            TokenType::CacheRead,
-        ] {
-            assert!(line.token_count(token_type).is_none(), "case {}", case.name);
-        }
         assert_claude_non_billable_value(
             case.name,
             value,
