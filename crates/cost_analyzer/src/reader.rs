@@ -18,7 +18,7 @@ use crate::logs::{AnalyzableLog, LineWithCost};
 const JSONL_EXTENSION: &str = "jsonl";
 /// Keep parsing concurrency intentionally small because JSON decoding is CPU-bound and we only
 /// need enough parallelism to overlap file I/O with a few parser tasks.
-const MAX_CONCURRENT_PARSE_TASKS: usize = 4;
+const MAX_CONCURRENT_PARSE_TASKS: usize = 8;
 
 async fn send_output<T>(
     tx: &mpsc::Sender<miette::Result<T>>,
