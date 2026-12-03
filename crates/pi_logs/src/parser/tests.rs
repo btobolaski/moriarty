@@ -979,6 +979,7 @@ fn provider_order_is_stable() {
     assert!(Provider::OpenAi < Provider::OpenAiCodex);
     assert!(Provider::OpenAiCodex < Provider::OpenRouter);
     assert!(Provider::OpenRouter < Provider::Faux);
+    assert!(Provider::Faux < Provider::H2);
 }
 
 #[test]
@@ -990,6 +991,24 @@ fn model_change_with_faux() {
             assert_eq!(model_change.parent_id.as_deref(), Some("session-root"));
             assert_eq!(model_change.provider, Provider::Faux);
             assert_eq!(model_change.model_id, "faux-1");
+        }
+        other => panic!("expected ModelChange, got {other:?}"),
+    }
+}
+
+#[test]
+fn model_change_with_h2() {
+    let line = parse(model_change_json(
+        Some("session-root"),
+        "h2",
+        "models/gm-openai-direct",
+    ));
+
+    match line {
+        PiLogLine::ModelChange(model_change) => {
+            assert_eq!(model_change.parent_id.as_deref(), Some("session-root"));
+            assert_eq!(model_change.provider, Provider::H2);
+            assert_eq!(model_change.model_id, "models/gm-openai-direct");
         }
         other => panic!("expected ModelChange, got {other:?}"),
     }

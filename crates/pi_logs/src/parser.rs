@@ -1205,6 +1205,7 @@ pub enum Provider {
     OpenRouter,
     #[serde(rename = "faux")]
     Faux,
+    H2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

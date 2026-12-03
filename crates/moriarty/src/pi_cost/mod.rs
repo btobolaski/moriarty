@@ -121,6 +121,7 @@ fn provider_label(provider: Provider) -> &'static str {
         Provider::OpenAiCodex => "OpenAI Codex",
         Provider::OpenRouter => "OpenRouter",
         Provider::Faux => "Faux",
+        Provider::H2 => "H2",
     }
 }
 
