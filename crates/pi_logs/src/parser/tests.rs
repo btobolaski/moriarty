@@ -7153,6 +7153,20 @@ fn custom_message_shepard_roster_has_no_details() {
 }
 
 #[test]
+fn custom_message_shepard_completion_reminder_has_no_details() {
+    // Pinned from a production line (the parse failure that motivated the
+    // variant): the completion reminder carries only outer `content`.
+    assert!(matches!(
+        parse_custom_message_payload(
+            "Submit your final text response using shepard_complete.",
+            "shepard-completion-reminder",
+            None,
+        ),
+        CustomMessagePayload::ShepardCompletionReminder
+    ));
+}
+
+#[test]
 fn shepard_receipts_parse_strictly() {
     assert!(matches!(
         tool_result_with_details("shepard_complete", json!({})).details,

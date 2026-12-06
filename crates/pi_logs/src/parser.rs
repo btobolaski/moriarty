@@ -614,6 +614,11 @@ pub enum CustomMessagePayload {
     /// attached.
     #[serde(rename = "shepard.reminder")]
     ShepardReminder,
+    /// Injected by shepard's child runner when the agent ends a turn without
+    /// submitting through `shepard_complete`; the instruction lives in the
+    /// outer `content` field and no structured `details` payload is attached.
+    #[serde(rename = "shepard-completion-reminder")]
+    ShepardCompletionReminder,
 }
 
 // ---------------------------------------------------------------------------
