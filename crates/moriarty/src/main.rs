@@ -522,7 +522,7 @@ enum RulesCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Suggest anchored rules from hook logs, using recorded mode scope when reconstructable
+    /// Suggest Bash and tool rules from hook logs, using recorded mode scope when reconstructable
     Suggest {
         /// Directory containing hook logs (defaults to ~/.local/state/moriarty/hooks)
         #[arg(short, long)]
@@ -536,16 +536,17 @@ enum RulesCommand {
         /// Timezone for interpreting date-only and naive datetime inputs (local or utc)
         #[arg(long, default_value = "local")]
         timezone: String,
-        /// Which recorded outcome to mine for suggestions (ask or deny)
-        #[arg(long, value_enum, default_value = "ask")]
-        result: PreToolResult,
+        /// Recorded hook outcome (default: Bash ask; other tools ask or passthrough).
+        /// Passthrough is a hook result, not user approval.
+        #[arg(long, value_enum)]
+        result: Option<PreToolResult>,
         /// Maximum number of suggestions to emit
         #[arg(long, default_value_t = 10)]
         limit: usize,
-        /// Only suggest commands seen at least this many times
+        /// Only suggest rules supported by at least this many events
         #[arg(long, default_value_t = 2)]
         min_count: u64,
-        /// Generated pattern shape: a fully-literal exact match per leaf, a program-name prefix,
+        /// Bash pattern shape (tool fields always use equality): a fully-literal exact match per leaf, a program-name prefix,
         /// or a fuzzy per-program generalization over observed subcommands
         #[arg(long = "match", value_enum, default_value = "exact")]
         match_mode: rules::MatchMode,
@@ -559,7 +560,7 @@ enum RulesCommand {
         /// Mine only lines recorded under this exact rule-set hash (default: the active config's hash)
         #[arg(long, value_name = "HASH")]
         rules_hash: Option<String>,
-        /// Output as JSON ([{rule, count, observed_commands}]) instead of TOML
+        /// Output as JSON (rule and count, plus observed_commands for Bash) instead of TOML
         #[arg(long)]
         json: bool,
     },
@@ -738,8 +739,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        Cli, Command, GraphsCommand, HooksCommand, PiCommand, RulesCommand, TestCommand,
-        parse_date_timezone, resolve_claude_logs_dir, resolve_pi_sessions_dir,
+        Cli, Command, GraphsCommand, HooksCommand, PiCommand, PreToolResult, RulesCommand,
+        TestCommand, parse_date_timezone, resolve_claude_logs_dir, resolve_pi_sessions_dir,
     };
     use crate::{
         cost_report::DateTimezone, permission_mode::PermissionMode, test_helpers::TestEnvVarGuard,
@@ -1177,6 +1178,28 @@ mod tests {
                 assert_eq!(match_mode, MatchMode::Prefix);
             }
             other => panic!("expected rules suggest command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_selects_suggest_outcome() {
+        for (args, expected) in [
+            (vec![], None),
+            (vec!["--result", "ask"], Some(PreToolResult::Ask)),
+            (
+                vec!["--result", "passthrough"],
+                Some(PreToolResult::Passthrough),
+            ),
+        ] {
+            let cli = Cli::try_parse_from(["moriarty", "rules", "suggest"].into_iter().chain(args))
+                .unwrap();
+            let Command::Rules {
+                subcommand: RulesCommand::Suggest { result, .. },
+            } = cli.command
+            else {
+                panic!("expected suggest")
+            };
+            assert_eq!(result, expected);
         }
     }
 

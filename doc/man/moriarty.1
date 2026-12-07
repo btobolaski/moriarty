@@ -116,7 +116,8 @@
 .Op Fl d Ar dir
 .Op Fl \-start\-time Ar DATETIME
 .Op Fl \-end\-time Ar DATETIME
-.Op Fl \-result Ar ask|deny
+.Op Fl \-timezone Ar local|utc
+.Op Fl \-result Ar allow|deny|ask|modify|passthrough
 .Op Fl \-limit Ar n
 .Op Fl \-min\-count Ar n
 .Op Fl \-match Ar exact|prefix|fuzzy
@@ -587,9 +588,10 @@ selects a hook log directory instead of
 .Pa ~/.local/state/moriarty/hooks .
 There is no JSON output mode.
 .It Cm rules suggest
-Suggest anchored rules for commands the hook frequently prompted on, mined from the
-hook logs.
-Each recorded command is first split into the leaf simple\-commands the hook actually
+Suggest native Bash and tool rules from recorded hook calls, ranked together by event count up to one limit.
+Calls are not inferred from script text. By default, mine Bash asks and non-Bash asks or passthroughs.
+Passthrough is a hook decision, not user approval.
+Each recorded Bash command is first split into the leaf simple\-commands the hook actually
 evaluates, including configured path\-alias expansion and recorded working\-directory
 normalization, so a compound like
 .Ql git status && ls
@@ -597,17 +599,26 @@ yields one candidate per leaf and a leaf shared by several compounds accumulates
 Consumed alias declarations are omitted, and confirmation\-required alias leaves are
 excluded rather than proposed as rules.
 .Fl \-result
-selects the recorded outcome to mine
-.Pq Cm ask No or Cm deny ;
+selects only that recorded outcome;
 .Fl \-match Cm exact|prefix|fuzzy
-chooses the generated pattern shape; and
+chooses the Bash pattern shape; and
 .Fl \-action Cm ask|deny|allow|allow-redirect
-sets the action.
+sets the action (default Ask, or Deny when mining denials).
+Tool rules require typed equality on every observed top-level field but accept extra keys, even for Allow.
+Path values are literal, not restricted to the recorded directory. Conditions may contain sensitive arguments;
+review before sharing or installing either format. Tool warnings go to standard error in both formats;
+with JSON, the scope note also goes to standard error so standard output remains a single array.
+Rows allowed by current tool policy do not contribute.
+Missing cwd metadata excludes historical rows. Separately, if a tool locality check needs a recorded directory
+that no longer exists, its events are counted and excluded; other rows do not require it to exist.
+Tool candidates that cannot load losslessly are skipped before locality evaluation and do not count as unavailable directories.
+In JSON, tool entries have rule and count; only Bash entries include observed_commands.
 .Cm allow
 and
 .Cm allow-redirect
 are refused unless
 .Fl \-match Cm exact .
+For Bash,
 .Cm exact
 emits one fully\-literal, fully\-anchored pattern per redirect\-free command match;
 .Cm prefix
@@ -626,7 +637,7 @@ clusters under
 They omit leaves whose normalized command text still does not begin with that
 literal program, because the generated anchor would not match them; exact
 generation remains available for those leaves.
-The suggestion lists every observed command it covers so the generalization is reviewable.
+The Bash JSON entry lists every observed command it covers so the generalization is reviewable.
 With
 .Fl \-action Cm allow-redirect ,
 Moriarty instead enumerates each static redirect endpoint, resolves all

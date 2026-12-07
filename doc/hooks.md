@@ -8,7 +8,8 @@ boundaries, read the [architecture reference](architecture.md) and the
 
 The [Bash path-alias policy specification](../openspec/specs/bash-path-alias-policy/spec.md) defines the alias-name
 contract. The [Permission-mode policy specification](../openspec/specs/permission-mode-policy/spec.md) defines exact
-mode names, rule eligibility, and mode propagation.
+mode names, rule eligibility, and mode propagation. The [rule-suggestions specification](../openspec/specs/rule-suggestions/spec.md)
+defines which recorded calls contribute to `rules suggest` and how their rules are ranked and rendered.
 
 - **PreToolUse hook**: Two-tier permission system from `~/.config/moriarty/tool_rules.toml`:
   - **Permission-mode eligibility**: tool and Bash engines skip ineligible rules in place before other gates, preserving
@@ -184,14 +185,19 @@ mode names, rule eligibility, and mode propagation.
   same-domain rules fully shadowed across their direction/locality scope, over-broad command Allows, and broad
   local/non-local redirect authority), `list-fragments`, `schema` (round-tripped against `UserConfig` in tests),
   `starter` (paste-ready read-only command rules plus `/dev/null`, output-descriptor, and stdin `&0` input rules),
-  `suggest` (anchored rules mined from hook logs; each recorded command is split into the leaf simple-commands the hook
+  `suggest` (Bash and tool rules ranked together by event count). The default selects Bash `ask` and non-Bash `ask` or
+  `passthrough` before counting hash skips. For non-Bash tools, candidates that fail a lossless `UserConfig` TOML round trip
+  are skipped before locality evaluation. For the remaining inputs, the checked tool evaluator excludes Allows at each
+  recorded cwd and mode before counts and modes are pooled. If a required locality check cannot resolve a deleted cwd,
+  its events are counted separately from missing cwd metadata; other evaluation errors propagate. Only recorded calls count. For Bash, each
+  recorded command is split into the leaf simple-commands the hook
   actually evaluates — normalized with the recorded cwd — before pattern generation, so compounds yield per-leaf
   candidates with summed counts, consumed alias declarations omitted, and confirmation-required alias leaves excluded; a
   bailed command stays whole, while an alias-policy Deny yields no candidate. `--match exact|prefix|fuzzy` picks the
   shape, where prefix/fuzzy clustering reuses brush-derived program and argument metadata rather than reparsing leaf
   text; leaves whose normalized match text does not start with the literal program stay exact-only. Fuzzy generalizes
   simple-identifier subcommands into a closed alternation like `^cargo (build|check)(\s|$)`, falling back to a program
-  prefix; Allow is emitted only with `--match exact`). Explicit `--action allow-redirect` is also exact-only and
+  prefix; Allow is emitted only with `--match exact`. Explicit `--action allow-redirect` is also exact-only and
   switches to target mining: active redirect policy is filtered out; leaves containing dynamic or
   shell-context-dependent endpoints and command-blocked leaves are omitted; project targets preserve each endpoint's
   direction and emit `allow_local = true`. Local target patterns are portable across project cwds. Historical tilde

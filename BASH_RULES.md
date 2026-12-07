@@ -472,6 +472,8 @@ JSON retains exact names. `rules suggest` tags generated rules with the canonica
 built-in or custom; if any contributing record is mode-less, the suggestion is unrestricted because its original mode
 cannot be reconstructed. Historical rows without a recorded cwd are excluded from replay and suggestion mining, with the
 excluded count reported, because filesystem policy cannot be reproduced safely without the original base directory.
+Tool suggestion mining separately counts events whose recorded directory has disappeared **only** if active tool policy
+needs it for an `allow_local` check. Other tools in the same directory can still contribute.
 Historical logs do not record HOME, so replay and suggestion mining resolve tilde targets against the current process
 HOME and live filesystem. Strict lint warns on `modes = []`, missing mode-overlapping redirect policy, and shadowing
 between same-domain rules whose mode eligibility overlaps. These checks compare exact names, so `review` and `Review`
@@ -902,7 +904,7 @@ Generate exact endpoint rules from recorded prompts explicitly:
 moriarty rules suggest --action allow-redirect --match exact
 ```
 
-Ordinary exact suggestions use redirect-free command text. Prefix and fuzzy suggestions use the parsed program value, so
+Ordinary exact **Bash** suggestions use redirect-free command text. Prefix and fuzzy suggestions use the parsed program value, so
 a prefix redirect such as `>report cargo build` clusters under `cargo`; leaves whose normalized command text still does
 not begin with that parsed value (for example unsupported command-name shapes) are omitted. Redirect suggestions are
 never chosen by default. Prefix and fuzzy redirect suggestions are rejected before logs are read. The generator resolves
@@ -913,6 +915,34 @@ paths. Ordinary `Allow` suggestions omit leaves already allowed by active comman
 retain a command-allowed leaf when redirect policy still prompts. Historical rows without cwd are excluded. Local
 suggestions match cwd-relative names in every project; they are not scoped to the repository where they were mined.
 Review generated rules before installing them; strict lint warns about broad redirect authority.
+
+## Suggesting non-Bash tool rules
+
+Unless `--action allow-redirect` selects Bash redirects only, `moriarty rules suggest` selects Bash `ask` and other
+tools' `ask` or `passthrough` outcomes. An explicit
+`--result` selects only that hook outcome; passthrough is not user approval. Only independently logged calls count,
+not calls inferred from scripts. Rows already allowed at their recorded cwd and mode are excluded. Tool and Bash rules
+compete by event count for one `--limit`.
+
+For example, a recorded `Read` with `{"file_path":"src/main.rs","limit":20}` can produce the following rule (renamed for readability):
+
+```toml
+[[tool_rules]]
+name = "review-read-main"
+tool = "Read"
+conditions = [
+  { type = "Equals", field = "file_path", value = "src/main.rs" },
+  { type = "Equals", field = "limit", value = 20 },
+]
+action = { type = "Ask" }
+```
+
+All observed top-level fields must match, including their types and nested values, even under `--match prefix` or
+`fuzzy`. Extra top-level fields still match. Paths compare as raw strings, not filesystem identities: the same relative
+path can match in another project. Review conditions for sensitive data before sharing or installing either format.
+The default action is Ask (Deny for `--result deny`); requesting `--action allow --match exact` does not constrain
+additional keys or add a locality check. Unloadable or lossy tool rules are skipped before locality checks and do not
+contribute to the unavailable-directory count or the shared limit. In JSON, check for `rule.tool`; only Bash entries have `observed_commands`.
 
 ## Security Best Practices
 

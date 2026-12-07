@@ -9,12 +9,12 @@
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    env, fs,
+    env, fmt, fs, io,
     path::{Path, PathBuf},
     time::Duration,
 };
 
-use miette::{IntoDiagnostic, WrapErr};
+use miette::Report;
 use regex::Regex;
 use serde::Serialize;
 use tokio::{task::spawn_blocking, time::timeout};
@@ -617,21 +617,38 @@ fn rule_matches_regex(
         .is_some_and(|value| legacy.regex.is_match(&value))
 }
 
+/// Preserve cwd-resolution provenance across the blocking task and miette context boundary.
+#[derive(Debug)]
+pub(crate) struct LocalCwdError {
+    cwd: PathBuf,
+    kind: io::ErrorKind,
+}
+
+impl fmt::Display for LocalCwdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Failed to canonicalize hook cwd for allow_local check: {}",
+            self.cwd.display()
+        )
+    }
+}
+
+impl LocalCwdError {
+    pub(crate) fn is_not_found(&self) -> bool {
+        self.kind == io::ErrorKind::NotFound
+    }
+}
+
 fn evaluate_local_paths(
     tool_input: &serde_json::Value,
     cwd: &Path,
 ) -> miette::Result<LocalPathEvaluation> {
-    let canonical_cwd = fs::canonicalize(cwd)
-        .inspect_err(|error| {
-            warn!(cwd = %cwd.display(), error = %error, "Failed to canonicalize hook cwd for allow_local check");
-        })
-        .into_diagnostic()
-        .wrap_err_with(|| {
-            format!(
-                "Failed to canonicalize hook cwd for allow_local check: {}",
-                cwd.display()
-            )
-        })?;
+    let canonical_cwd = fs::canonicalize(cwd).map_err(|error| {
+        warn!(cwd = %cwd.display(), error = %error, "Failed to canonicalize hook cwd for allow_local check");
+        let context = LocalCwdError { cwd: cwd.to_owned(), kind: error.kind() };
+        Report::from_err(error).wrap_err(context)
+    })?;
 
     Ok(LocalPathEvaluation {
         canonical_cwd: canonical_cwd.clone(),

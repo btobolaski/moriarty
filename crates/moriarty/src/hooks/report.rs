@@ -185,8 +185,14 @@ pub(crate) async fn aggregate(
     tool: Option<&str>,
     result: Option<PreToolResult>,
 ) -> miette::Result<Vec<ReportRow>> {
-    let aggregation =
-        aggregate_rows(dir, filter, tool, result, false, &RulesHashFilter::Any).await?;
+    let aggregation = aggregate_rows(
+        dir,
+        filter,
+        Selection::Report { tool, result },
+        false,
+        &RulesHashFilter::Any,
+    )
+    .await?;
     Ok(aggregation.rows)
 }
 
@@ -198,11 +204,10 @@ pub(crate) async fn aggregate(
 pub(crate) async fn aggregate_with_cwd(
     dir: Option<PathBuf>,
     filter: &TimeRangeFilter,
-    tool: Option<&str>,
-    result: Option<PreToolResult>,
+    selection: Selection<'_>,
     hash_filter: &RulesHashFilter,
 ) -> miette::Result<CwdAggregation> {
-    aggregate_rows(dir, filter, tool, result, true, hash_filter).await
+    aggregate_rows(dir, filter, selection, true, hash_filter).await
 }
 
 /// Folds timestamp-preserving outcomes as their files are read, so daily/directory reports retain
@@ -219,8 +224,10 @@ where
 {
     let filters = RecordFilters {
         time: filter,
-        tool: None,
-        result: None,
+        selection: Selection::Report {
+            tool: None,
+            result: None,
+        },
         hash: hash_filter,
     };
     fold_filtered_records(dir, filters, initial, |value, record| {
@@ -324,10 +331,46 @@ fn parse_recorded_permission_mode(mode: Option<String>) -> Option<PermissionMode
     mode.and_then(|mode| PermissionMode::try_from(mode).ok())
 }
 
+/// Select evidence before hash accounting so skip totals describe the requested history.
+pub(crate) enum Selection<'a> {
+    /// Public reports and replay retain independent optional tool and outcome filters.
+    Report {
+        tool: Option<&'a str>,
+        result: Option<PreToolResult>,
+    },
+    /// Keep Bash's prompt-only default; other tools include passthrough to discover coverage gaps.
+    Suggest {
+        result: Option<PreToolResult>,
+        /// Redirect targets exist only for Bash.
+        bash_only: bool,
+    },
+}
+
+impl Selection<'_> {
+    fn matches(&self, record: &HookRecord) -> bool {
+        match *self {
+            Self::Report { tool, result } => {
+                tool.is_none_or(|t| t == record.tool_name)
+                    && result.is_none_or(|r| r == record.result)
+            }
+            Self::Suggest { result, bash_only } => {
+                let bash = record.tool_name == "Bash";
+                (!bash_only || bash)
+                    && match result {
+                        Some(r) => record.result == r,
+                        None => {
+                            record.result == PreToolResult::Ask
+                                || (!bash && record.result == PreToolResult::Passthrough)
+                        }
+                    }
+            }
+        }
+    }
+}
+
 struct RecordFilters<'a> {
     time: &'a TimeRangeFilter,
-    tool: Option<&'a str>,
-    result: Option<PreToolResult>,
+    selection: Selection<'a>,
     hash: &'a RulesHashFilter,
 }
 
@@ -335,12 +378,7 @@ impl RecordFilters<'_> {
     /// Hash filtering follows the other predicates so skip counts describe only otherwise-in-scope
     /// records; every report consumer shares this ordering.
     fn keep(&self, record: HookRecord, skipped: &mut HashSkipStats) -> Option<HookRecord> {
-        if self
-            .tool
-            .is_some_and(|tool| tool != record.tool_name.as_str())
-            || self.result.is_some_and(|result| result != record.result)
-            || !self.time.contains(&record.timestamp)
-        {
+        if !self.selection.matches(&record) || !self.time.contains(&record.timestamp) {
             return None;
         }
 
@@ -444,15 +482,13 @@ fn finish_rows(counts: HashMap<RowKey, u64>, skipped: HashSkipStats) -> CwdAggre
 async fn aggregate_rows(
     dir: Option<PathBuf>,
     filter: &TimeRangeFilter,
-    tool: Option<&str>,
-    result: Option<PreToolResult>,
+    selection: Selection<'_>,
     include_cwd: bool,
     hash_filter: &RulesHashFilter,
 ) -> miette::Result<CwdAggregation> {
     let filters = RecordFilters {
         time: filter,
-        tool,
-        result,
+        selection,
         hash: hash_filter,
     };
     let (counts, skipped) =
@@ -524,8 +560,7 @@ mod tests {
     ) -> CwdAggregation {
         let filters = RecordFilters {
             time: filter,
-            tool,
-            result,
+            selection: Selection::Report { tool, result },
             hash: hash_filter,
         };
         let mut skipped = HashSkipStats::default();

@@ -61,16 +61,18 @@ all attempted tool calls. From here, you have two options: the proactive and the
 ## Proactive
 
 As you get prompted for approval to run tools, keep a list of them. Then ask an agent to read the documentation on the
-rules and update them to allow those tools to be executed. You'll need to utilize this method for tool rules as rules
-suggest doesn't currently produce suggestions for tool rules.
+rules and draft the policy you want. This also works for calls that do not appear in your hook logs.
 
 ## Reactive
 
-Just let the agent go about its business and moriarty will be collecting logs of the tool calls that the agents attempt
-as well as the results. After you have run for a while, you can run `moriarty rules suggest` for a list of rules to add.
-These will all generate as Ask but, you should modify them to Approve or Deny depending on what you want. rules suggest
-does try to do some fuzzy matching but, it is not particularly good so, again, you'll probably want to have an agent
-look at the suggestions and then write the rules.
+After the hook has logged repeated calls, review `moriarty rules suggest`. It ranks Bash prompts alongside other
+tools' prompts and passthroughs. To inspect only passthroughs, run `moriarty rules suggest --result passthrough --json`.
+Passthrough means the hook deferred; it is not approval or proof that the call ran. Calls inside a script must have
+their own hook records to contribute.
+
+Rules default to Ask, or Deny for `--result deny`. Request an Allow explicitly with `--action allow --match exact`.
+A tool rule requires every recorded field but accepts extra top-level fields; a relative path can match in other
+projects. Review the logged values for sensitive data before sharing or installing the output.
 
 ## Interaction with Claude Code auto mode
 

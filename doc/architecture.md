@@ -15,6 +15,7 @@ binary entry point is `crates/moriarty/src/main.rs`; `my-workspace-hack` is mana
   unconfigured-name denial, and shared hook/offline evaluation.
 - [Permission-mode policy specification](../openspec/specs/permission-mode-policy/spec.md): free-form mode identity,
   rule eligibility, and propagation across hooks, offline evaluation, and recorded workflows.
+- [Rule suggestions](../openspec/specs/rule-suggestions/spec.md): how recorded Bash and tool calls become candidate permission rules.
 - [Supervisor crate rustdoc source](../crates/process_supervisor/src/lib.rs): public API contract and assurance limits.
 - [Project-tools configuration manual](man/moriarty-project-tools.5): command/check configuration and approvals.
 

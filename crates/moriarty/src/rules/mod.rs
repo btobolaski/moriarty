@@ -8,6 +8,7 @@ mod report;
 
 // standard library
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
     sync::LazyLock,
@@ -30,14 +31,17 @@ use crate::{
             RuleResult, default_fragments, expand_fragments,
         },
         command_split::FilterCommand,
-        report::{CwdAggregation, HashSkipStats, ReportRow, RulesHashFilter, aggregate_with_cwd},
+        report::{
+            CwdAggregation, HashSkipStats, ReportRow, RulesHashFilter, Selection,
+            aggregate_with_cwd,
+        },
         result::PreToolResult,
-        tool_rules::ToolRuleEngine,
+        tool_rules::{LocalCwdError, ToolRuleEngine, ToolRuleResult},
     },
     permission_mode::{PermissionMode, mode_restrictions_overlap},
     user_config::{
-        BashRule, BashRuleAction, RedirectDirection, RedirectRuleAction, ToolRule, UserConfig,
-        load_user_config, load_user_config_from,
+        BashRule, BashRuleAction, RedirectDirection, RedirectRuleAction, ToolRule, ToolRuleAction,
+        ToolRuleCondition, UserConfig, load_user_config, load_user_config_from,
     },
 };
 
@@ -53,6 +57,8 @@ pub enum MatchMode {
     /// prefix when the second tokens are not all simple identifiers.
     Fuzzy,
 }
+
+const SUGGESTED_DENY_REASON: &str = "Suggested deny — review before keeping";
 
 /// Action assigned to rules emitted by `rules suggest`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -724,7 +730,7 @@ struct SuggestOptions {
     start_time: Option<String>,
     end_time: Option<String>,
     timezone: String,
-    result: PreToolResult,
+    result: Option<PreToolResult>,
     limit: usize,
     min_count: u64,
     match_mode: MatchMode,
@@ -790,7 +796,23 @@ fn rules_scope_note(active_hash: &Option<String>, skipped: &HashSkipStats) -> St
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
-struct Suggestion {
+#[serde(untagged)]
+enum Suggestion {
+    Bash(BashSuggestion),
+    Tool { rule: ToolRule, count: u64 },
+}
+
+impl Suggestion {
+    fn count(&self) -> u64 {
+        match self {
+            Self::Bash(bash) => bash.count,
+            Self::Tool { count, .. } => *count,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct BashSuggestion {
     rule: BashRule,
     count: u64,
     /// Every recorded command that contributed to this suggestion, so a generalized (prefix/fuzzy)
@@ -801,7 +823,9 @@ struct Suggestion {
 /// Returns suggestions and a scope note without rendering, so callers can assert on the raw
 /// results without capturing stdout.
 async fn collect_suggestions(opts: &SuggestOptions) -> miette::Result<(Vec<Suggestion>, String)> {
-    let action = opts.action.unwrap_or_else(|| default_action(opts.result));
+    let action = opts
+        .action
+        .unwrap_or_else(|| default_action(opts.result.unwrap_or(PreToolResult::Ask)));
 
     // Auto-authorization suggestions must never generalize beyond observed commands or targets.
     if !matches!(opts.match_mode, MatchMode::Exact) {
@@ -812,7 +836,7 @@ async fn collect_suggestions(opts: &SuggestOptions) -> miette::Result<(Vec<Sugge
         };
         if !label.is_empty() {
             return Err(miette::miette!(
-                "Refusing to suggest {label} rules with --match {}; use --match exact for literal, fully-anchored {label} rules",
+                "Refusing to suggest {label} rules with --match {}; use --match exact for {label} rules",
                 match_mode_label(opts.match_mode)
             ));
         }
@@ -825,82 +849,118 @@ async fn collect_suggestions(opts: &SuggestOptions) -> miette::Result<(Vec<Sugge
     )?;
     let (hash_filter, active_hash) =
         resolve_hash_filter(opts.all_rules, opts.rules_hash.clone()).await?;
-    let engine = BashRuleEngine::from_config(load_user_config().await?)?;
+    let tool_action = match action {
+        SuggestAction::Allow => Some(ToolRuleAction::Allow),
+        SuggestAction::Ask => Some(ToolRuleAction::Ask),
+        SuggestAction::Deny => Some(ToolRuleAction::Deny {
+            value: SUGGESTED_DENY_REASON.into(),
+        }),
+        SuggestAction::AllowRedirect => None,
+    };
+    let mut config = load_user_config().await?;
+    let tool_engine = ToolRuleEngine::from_config(
+        config.tool_rules.take().unwrap_or_default(),
+        config.pattern_fragments.clone(),
+    );
+    let engine = BashRuleEngine::from_config(config)?;
     let CwdAggregation { rows, skipped } = aggregate_with_cwd(
         opts.dir.clone(),
         &filter,
-        Some("Bash"),
-        Some(opts.result),
+        Selection::Suggest {
+            result: opts.result,
+            bash_only: tool_action.is_none(),
+        },
         &hash_filter,
     )
     .await?;
     let skipped_no_cwd: u64 = rows
         .iter()
-        .filter(|row| row.cwd.is_empty() && row.bash_command().is_some())
+        .filter(|row| {
+            row.cwd.is_empty() && (row.tool_name != "Bash" || row.bash_command().is_some())
+        })
         .map(|row| row.count)
         .sum();
-    let suggestions = if matches!(action, SuggestAction::AllowRedirect) {
-        build_redirect_suggestions(&rows, opts.min_count, opts.limit, &engine)
-    } else {
-        build_suggestions(
-            &rows,
-            opts.match_mode,
-            action,
-            opts.min_count,
-            opts.limit,
-            &engine,
-        )
-    };
     let mut scope = rules_scope_note(&active_hash, &skipped);
-    if skipped_no_cwd > 0 {
-        scope.push_str(&format!(
-            " Skipped {skipped_no_cwd} historical record(s) without a recorded cwd."
-        ));
-    }
-    if matches!(action, SuggestAction::AllowRedirect) {
+    let suggestions = if let Some(tool_action) = tool_action {
+        let bash = build_suggestions(&rows, opts.match_mode, action, opts.min_count, &engine);
+        let mut suggestions: Vec<_> = bash.into_iter().map(Suggestion::Bash).collect();
+        let (tools, unavailable) =
+            build_tool_suggestions(&rows, tool_action, opts.min_count, &tool_engine).await?;
+        suggestions.extend(tools);
+        // Stable sort retains Bash tie order, followed by tool name and key-sorted input.
+        suggestions.sort_by_key(|s| Reverse(s.count()));
+        suggestions.truncate(opts.limit);
+        if unavailable > 0 {
+            scope.push_str(&format!(" Skipped {unavailable} historical record(s) whose recorded cwd was unavailable for tool locality checks."));
+        }
+        suggestions
+    } else {
         scope.push_str(
             " Local redirect patterns are cwd-relative and therefore apply in every project.",
         );
+        build_redirect_suggestions(&rows, opts.min_count, opts.limit, &engine)
+            .into_iter()
+            .map(Suggestion::Bash)
+            .collect()
+    };
+    if skipped_no_cwd > 0 {
+        scope.push_str(&format!(
+            " Skipped {skipped_no_cwd} historical record(s) without a recorded cwd (missing metadata, before policy evaluation)."
+        ));
     }
     Ok((suggestions, scope))
 }
 
 async fn suggest(opts: SuggestOptions) -> miette::Result<()> {
-    let (suggestions, scope) = collect_suggestions(&opts).await?;
+    let (stdout, stderr) = suggestion_output(&opts).await?;
+    eprint!("{stderr}");
+    print!("{stdout}");
+    Ok(())
+}
 
+async fn suggestion_output(opts: &SuggestOptions) -> miette::Result<(String, String)> {
+    let (suggestions, scope) = collect_suggestions(opts).await?;
+    let mut stderr = String::new();
+    if suggestions
+        .iter()
+        .any(|s| matches!(s, Suggestion::Tool { .. }))
+    {
+        stderr.push_str("Review tool rules before sharing or installing: conditions can contain sensitive logged values, and extra top-level fields are not constrained.\n");
+    }
     if opts.json {
         // The scope note goes to stderr so stdout stays the suggestions array that callers parse.
-        eprintln!("{scope}");
+        stderr.push_str(&scope);
+        stderr.push('\n');
         let rendered = serde_json::to_string_pretty(&suggestions)
             .into_diagnostic()
             .wrap_err("Failed to serialize suggestions")?;
-        println!("{rendered}");
-        return Ok(());
+        return Ok((format!("{rendered}\n"), stderr));
     }
 
     if suggestions.is_empty() {
-        println!("# {scope}");
-        println!("# No commands matched (try lowering --min-count or widening the time range).");
-        return Ok(());
+        return Ok((
+            format!("# {scope}\n# No eligible rule suggestions.\n"),
+            stderr,
+        ));
     }
 
-    let config = UserConfig {
-        pattern_fragments: None,
-        bash_path_aliases_deny_unconfigured: false,
-        bash_path_aliases: BTreeSet::new(),
-        bash_rules: Some(suggestions.iter().map(|s| s.rule.clone()).collect()),
-        tool_rules: None,
-    };
+    let mut config = UserConfig::default();
+    for suggestion in suggestions {
+        match suggestion {
+            Suggestion::Bash(bash) => config.bash_rules.get_or_insert_default().push(bash.rule),
+            Suggestion::Tool { rule, .. } => config.tool_rules.get_or_insert_default().push(rule),
+        }
+    }
     let toml = toml::to_string_pretty(&config)
         .into_diagnostic()
         .wrap_err("Failed to render suggestions")?;
 
-    println!("# Suggested rules from the hook logs. Review before adding them to tool_rules.toml.");
-    println!("# {scope}");
-    println!("# Re-run with --json to see how often each command was seen.");
-    println!();
-    print!("{toml}");
-    Ok(())
+    Ok((
+        format!(
+            "# Suggested rules from the hook logs. Review before adding them to tool_rules.toml.\n# {scope}\n# Re-run with --json to see how many events support each rule.\n\n{toml}"
+        ),
+        stderr,
+    ))
 }
 
 /// When `--action` is unspecified, mirror the mined outcome: deny-derived suggestions default to
@@ -940,8 +1000,12 @@ impl Default for ObservedGroup {
 
 impl ObservedGroup {
     fn absorb(&mut self, count: u64, observed_command: &str, mode: Option<PermissionMode>) {
-        self.count += count;
         self.observed.insert(observed_command.to_string());
+        self.absorb_evidence(count, mode);
+    }
+
+    fn absorb_evidence(&mut self, count: u64, mode: Option<PermissionMode>) {
+        self.count += count;
         match mode {
             Some(mode) => {
                 if let Some(modes) = &mut self.modes {
@@ -973,6 +1037,111 @@ impl ObservedGroup {
     }
 }
 
+async fn build_tool_suggestions(
+    rows: &[ReportRow],
+    action: ToolRuleAction,
+    min_count: u64,
+    engine: &ToolRuleEngine,
+) -> miette::Result<(Vec<Suggestion>, u64)> {
+    let mut groups = BTreeMap::new();
+    let mut unavailable = 0;
+    for row in rows {
+        let Some(fields) = row.arguments.as_object() else {
+            continue;
+        };
+        if row.cwd.is_empty()
+            || matches!(row.tool_name.as_str(), "" | "*" | "Bash")
+            || fields.is_empty()
+        {
+            continue;
+        }
+        let key = (row.tool_name.as_str(), row.arguments.to_string());
+        let candidate = groups.entry(key).or_insert_with(|| {
+            let rule = tool_candidate(&row.tool_name, fields, action.clone());
+            tool_rule_is_loadable(&rule).then(|| (rule, ObservedGroup::default()))
+        });
+        let Some((_, group)) = candidate else {
+            continue;
+        };
+        match engine
+            .apply_rules_checked(
+                &row.tool_name,
+                &row.arguments,
+                &row.cwd,
+                row.permission_mode.as_ref(),
+            )
+            .await
+        {
+            Ok(ToolRuleResult::Allowed { .. }) => continue,
+            Ok(_) => {}
+            // Only a vanished recorded cwd makes coverage unknowable for this row alone.
+            // Timeout and permission errors are evaluation failures, not missing history.
+            Err(e)
+                if e.downcast_ref::<LocalCwdError>()
+                    .is_some_and(LocalCwdError::is_not_found) =>
+            {
+                unavailable += row.count;
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+        group.absorb_evidence(row.count, row.permission_mode.clone());
+    }
+    let mut suggestions = Vec::new();
+    for (mut rule, group) in groups.into_values().flatten() {
+        // A validated key can still lose every event to active policy or a deleted cwd.
+        if group.count < min_count.max(1) {
+            continue;
+        }
+        // Modes serialize as a flat set of validated strings, independent of the input conditions.
+        rule.modes = group.rule_modes();
+        suggestions.push(Suggestion::Tool {
+            rule,
+            count: group.count,
+        });
+    }
+    Ok((suggestions, unavailable))
+}
+
+// Null fields can disappear in TOML, and even renderable rules can exceed the reader's
+// nesting limit. Neither kind of input should trigger a historical locality check.
+fn tool_rule_is_loadable(rule: &ToolRule) -> bool {
+    let config = UserConfig {
+        tool_rules: Some(vec![rule.clone()]),
+        ..Default::default()
+    };
+    toml::to_string_pretty(&config)
+        .ok()
+        .and_then(|rendered| toml::from_str::<UserConfig>(&rendered).ok())
+        .is_some_and(|loaded| loaded == config)
+}
+
+fn tool_candidate(
+    tool: &str,
+    input: &serde_json::Map<String, serde_json::Value>,
+    action: ToolRuleAction,
+) -> ToolRule {
+    ToolRule {
+        name: format!(
+            "suggested-tool-{}",
+            short_hash(&serde_json::json!([tool, input]).to_string())
+        ),
+        tool: tool.to_owned(),
+        modes: None,
+        allow_local: false,
+        field: None,
+        pattern: None,
+        conditions: input
+            .iter()
+            .map(|(field, value)| ToolRuleCondition::Equals {
+                field: field.clone(),
+                value: value.clone(),
+            })
+            .collect(),
+        action,
+    }
+}
+
 struct ObservedLeaf {
     group: ObservedGroup,
     filter_command: Option<FilterCommand>,
@@ -997,9 +1166,8 @@ fn build_suggestions(
     match_mode: MatchMode,
     action: SuggestAction,
     min_count: u64,
-    limit: usize,
     engine: &BashRuleEngine,
-) -> Vec<Suggestion> {
+) -> Vec<BashSuggestion> {
     let mut leaves: BTreeMap<String, ObservedLeaf> = BTreeMap::new();
     let mut contexts = BTreeMap::new();
     for row in rows {
@@ -1084,10 +1252,10 @@ fn build_suggestions(
         }
     }
 
-    let mut suggestions: Vec<Suggestion> = patterns
+    patterns
         .into_iter()
         .filter(|(_, (_, group))| group.count >= min_count)
-        .map(|(pattern, (program, group))| Suggestion {
+        .map(|(pattern, (program, group))| BashSuggestion {
             rule: BashRule {
                 name: format!("suggested-{}-{}", program, short_hash(&pattern)),
                 pattern,
@@ -1097,24 +1265,16 @@ fn build_suggestions(
             count: group.count,
             observed_commands: group.observed.into_iter().collect(),
         })
-        .collect();
-
-    // Most frequent first; the pattern breaks ties so output is deterministic.
-    suggestions.sort_by(|a, b| {
-        b.count
-            .cmp(&a.count)
-            .then_with(|| a.rule.pattern.cmp(&b.rule.pattern))
-    });
-    suggestions.truncate(limit);
-    suggestions
+        .collect()
 }
 
+/// Redirect mining is exclusively Bash: no ordinary candidates compete for this limit.
 fn build_redirect_suggestions(
     rows: &[ReportRow],
     min_count: u64,
     limit: usize,
     engine: &BashRuleEngine,
-) -> Vec<Suggestion> {
+) -> Vec<BashSuggestion> {
     let mut targets: BTreeMap<RedirectTargetKey, ObservedGroup> = BTreeMap::new();
     let mut contexts = BTreeMap::new();
     for row in rows {
@@ -1195,7 +1355,7 @@ fn build_redirect_suggestions(
                 direction,
             } = target;
             let pattern = format!("^{}$", regex::escape(&match_text));
-            Suggestion {
+            BashSuggestion {
                 rule: BashRule {
                     name: redirect_suggestion_name(&pattern, is_local, direction),
                     pattern,
@@ -1294,9 +1454,9 @@ fn program_name(program: Option<&str>) -> String {
         .to_string()
 }
 
-/// A short, stable hash of the full command, disambiguating rule names for the same program.
-fn short_hash(command: &str) -> String {
-    crate::hashing::hash_string(command)
+/// Keep names stable across ranking changes without embedding the recorded arguments.
+fn short_hash(identity: &str) -> String {
+    crate::hashing::hash_string(identity)
         .strip_prefix("sha256:")
         .unwrap_or_default()
         .chars()
@@ -1324,7 +1484,7 @@ fn to_bash_action(action: SuggestAction) -> BashRuleAction {
             unreachable!("redirect suggestions use the target-specific builder")
         }
         SuggestAction::Deny => BashRuleAction::Deny {
-            value: "Suggested deny — review before keeping".to_string(),
+            value: SUGGESTED_DENY_REASON.into(),
         },
     }
 }
@@ -1381,8 +1541,16 @@ async fn replay(opts: ReplayOptions) -> miette::Result<()> {
         crate::cost_report::parse_timezone(&opts.timezone)?,
     )?;
     let (hash_filter, replayed_hash) = resolve_hash_filter(opts.all_rules, opts.rules_hash).await?;
-    let CwdAggregation { rows, skipped } =
-        aggregate_with_cwd(opts.dir, &filter, Some("Bash"), None, &hash_filter).await?;
+    let CwdAggregation { rows, skipped } = aggregate_with_cwd(
+        opts.dir,
+        &filter,
+        Selection::Report {
+            tool: Some("Bash"),
+            result: None,
+        },
+        &hash_filter,
+    )
+    .await?;
     let report = build_replay_report(&rows, &engine, opts.result, replayed_hash, skipped);
 
     if opts.json {
@@ -1603,16 +1771,15 @@ fn replay_command_label(command: &str, permission_mode: Option<&PermissionMode>)
 
 #[cfg(test)]
 mod tests {
-    use std::{env, path::Path, slice::from_ref};
+    use std::{path::Path, slice::from_ref};
+
+    use serde_json::{Value, json};
 
     use super::*;
-    use crate::{
-        test_helpers::{
-            PATH_ALIAS_COMMAND, SUBAGENT_EXECUTION_RULES, deny_redirect_rule,
-            directional_redirect_rule as directional_redirect, redirect_rule as redirect,
-            setup_isolated_xdg_config,
-        },
-        user_config::{BashRule, BashRuleAction, ToolRule, ToolRuleAction, ToolRuleCondition},
+    use crate::test_helpers::{
+        PATH_ALIAS_COMMAND, SUBAGENT_EXECUTION_RULES, deny_redirect_rule,
+        directional_redirect_rule as directional_redirect, redirect_rule as redirect,
+        setup_isolated_xdg_config, with_saturated_blocking_pool,
     };
 
     fn config_with_bash(rules: Vec<BashRule>) -> UserConfig {
@@ -1728,40 +1895,16 @@ mod tests {
             start_time: None,
             end_time: None,
             timezone: "utc".to_string(),
-            result: PreToolResult::Ask,
+            result: None,
             limit: 10,
             min_count: 1,
             match_mode: MatchMode::Exact,
             action: None,
+            // A fixture may install a new policy after recording the default config hash.
             all_rules: true,
             rules_hash: None,
             json: true,
         }
-    }
-
-    async fn write_bash_log(dir: &Path, records: &[(&str, &str)]) {
-        let lines = records
-            .iter()
-            .enumerate()
-            .map(|(index, (command, cwd))| {
-                serde_json::json!({
-                    "timestamp": format!("2026-06-10T{:02}:00:00Z", index + 1),
-                    "fields": {
-                        "message": "PreToolUse hook completed",
-                        "tool_name": "Bash",
-                        "tool_args": serde_json::json!({"command": command}).to_string(),
-                        "cwd": cwd,
-                        "rules_hash": "sha256:test",
-                        "result": "ask"
-                    }
-                })
-                .to_string()
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        tokio::fs::write(dir.join("hooks.log.2026-06-10"), format!("{lines}\n"))
-            .await
-            .unwrap();
     }
 
     #[test]
@@ -2188,6 +2331,422 @@ mod tests {
         bash_row_mode(command, count, result, cwd, None)
     }
 
+    fn tool_row(tool: &str, arguments: Value, count: u64) -> ReportRow {
+        ReportRow {
+            tool_name: tool.into(),
+            arguments,
+            ..bash_row("", count, PreToolResult::Ask)
+        }
+    }
+
+    fn log_line(mut fields: Value) -> String {
+        fields["message"] = json!("PreToolUse hook completed");
+        json!({"timestamp":"2026-06-10T01:00:00Z","fields":fields}).to_string()
+    }
+
+    async fn logged_suggest(rows: &[ReportRow]) -> (tempfile::TempDir, SuggestOptions) {
+        let dir = setup_isolated_xdg_config();
+        let hash = UserConfig::default().effective_hash();
+        let lines = rows.iter().flat_map(|r| {
+            let line = log_line(json!({"tool_name":r.tool_name,"tool_args":r.arguments.to_string(),
+                "result":r.result,"cwd":r.cwd,"permission_mode":r.permission_mode,"rules_hash":hash}));
+            std::iter::repeat_n(line, r.count.try_into().unwrap())
+        }).collect::<Vec<_>>();
+        tokio::fs::write(dir.path().join("hooks.log"), lines.join("\n"))
+            .await
+            .unwrap();
+        let opts = suggest_options(dir.path().into());
+        (dir, opts)
+    }
+
+    fn local_reader(modes: Option<BTreeSet<PermissionMode>>) -> ToolRule {
+        ToolRule {
+            allow_local: true,
+            modes,
+            ..tool_rule("local", "Read")
+        }
+    }
+
+    async fn install_policy(dir: &Path, policy: &str) {
+        let config = dir.join("moriarty");
+        tokio::fs::create_dir_all(&config).await.unwrap();
+        tokio::fs::write(config.join("tool_rules.toml"), policy)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn suggest_only_loadable_literal_tool_conditions() {
+        let input = json!({"file_path":"../raw/path","a.b":[3, {"strict":true}]});
+        let rows = [
+            ("", json!({"n":1})),
+            ("*", json!({"n":1})),
+            ("Read", json!("bad")),
+            ("Read", json!({})),
+            ("Read", json!({"n":{"x":null},"ok":true})),
+            ("Read", input.clone()),
+            ("mcp__x__read", input.clone()),
+        ]
+        .map(|(tool, args)| tool_row(tool, args, 2));
+        let (_dir, mut opts) = logged_suggest(&rows).await;
+        for mode in [MatchMode::Prefix, MatchMode::Fuzzy] {
+            opts.match_mode = mode;
+            let (suggestions, _) = collect_suggestions(&opts).await.unwrap();
+            assert_eq!(suggestions.len(), 2);
+            for (s, tool) in suggestions.iter().zip(["Read", "mcp__x__read"]) {
+                let Suggestion::Tool { rule, .. } = s else {
+                    panic!("expected tool")
+                };
+                let identity = serde_json::to_string(&(tool, &input)).unwrap();
+                assert_eq!(rule.tool, tool);
+                assert_eq!(
+                    rule.name,
+                    format!("suggested-tool-{}", short_hash(&identity))
+                );
+                assert_eq!(
+                    serde_json::to_value(&rule.conditions).unwrap(),
+                    json!([
+                        {"field":"a.b","type":"Equals","value":[3,{"strict":true}]},
+                        {"field":"file_path","type":"Equals","value":"../raw/path"}
+                    ])
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_policy_filters_each_cwd_and_mode_before_grouping() {
+        let local = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let rule = local_reader(Some(BTreeSet::from([PermissionMode::Plan])));
+        let engine = ToolRuleEngine::from_config(vec![rule], None);
+        let row = |dir: &Path, mode, count| ReportRow {
+            cwd: dir.display().to_string(),
+            permission_mode: mode,
+            ..tool_row("Read", json!({"file_path":local.path().join("x")}), count)
+        };
+        let plan = Some(PermissionMode::Plan);
+        let review = PermissionMode::try_from("review-only".to_owned()).unwrap();
+        let rows = [
+            row(local.path(), plan.clone(), 3),
+            row(local.path(), Some(review.clone()), 2),
+            row(other.path(), plan, 3),
+            row(other.path(), None, 3),
+        ];
+        let (covered, _) = build_tool_suggestions(&rows[..1], ToolRuleAction::Ask, 0, &engine)
+            .await
+            .unwrap();
+        assert!(covered.is_empty());
+
+        for (n, count, modes) in [
+            (2, 2, Some(BTreeSet::from([review.clone()]))),
+            (3, 5, Some(BTreeSet::from([review, PermissionMode::Plan]))),
+            (4, 8, None),
+        ] {
+            let (found, skipped) =
+                build_tool_suggestions(&rows[..n], ToolRuleAction::Ask, 2, &engine)
+                    .await
+                    .unwrap();
+            assert_eq!(skipped, 0);
+            assert!(
+                matches!(&found[..], [Suggestion::Tool {rule, count:c}] if *c == count && rule.modes == modes)
+            );
+        }
+    }
+
+    async fn logged_local_reader(rows: &[ReportRow]) -> (tempfile::TempDir, SuggestOptions) {
+        let (dir, opts) = logged_suggest(rows).await;
+        let config = UserConfig {
+            tool_rules: Some(vec![local_reader(None)]),
+            ..Default::default()
+        };
+        install_policy(dir.path(), &toml::to_string(&config).unwrap()).await;
+        (dir, opts)
+    }
+
+    #[tokio::test]
+    async fn tool_suggest_deleted_worktree_only_excludes_rows_needing_locality() {
+        let deleted = tempfile::tempdir().unwrap();
+        let cwd = deleted.path().display().to_string();
+        drop(deleted);
+        let mut rows = [
+            tool_row("Read", json!({"file_path":"x"}), 3),
+            tool_row("Other", json!({"n":2}), 2),
+        ];
+        for row in &mut rows {
+            row.cwd.clone_from(&cwd);
+        }
+        let (_dir, opts) = logged_local_reader(&rows).await;
+        let (found, scope) = collect_suggestions(&opts).await.unwrap();
+        assert!(matches!(&found[..], [Suggestion::Tool { rule, count:2 }] if rule.tool=="Other"));
+        assert!(
+            scope.contains("Skipped 3 historical record(s) whose recorded cwd was unavailable"),
+            "{scope}"
+        );
+        assert!(!scope.contains("without a recorded cwd"));
+    }
+
+    #[tokio::test]
+    async fn unloadable_tool_skips_locality_and_preserves_valid_output() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let invalid = ReportRow {
+            cwd: file.path().join("child").display().to_string(),
+            ..tool_row("Read", json!({"path":"x","options":{"flag":null}}), 3)
+        };
+        let valid = tool_row("Inspect", json!({"n":2}), 2);
+        let (_dir, mut opts) = logged_local_reader(&[invalid, valid]).await;
+
+        let (out, scope) = suggestion_output(&opts).await.unwrap();
+        assert!(!scope.contains("unavailable for tool locality checks"));
+        let [entry]: [Value; 1] = serde_json::from_str(&out).unwrap();
+        assert_eq!(entry["rule"]["tool"], "Inspect");
+        opts.json = false;
+        let (out, _) = suggestion_output(&opts).await.unwrap();
+        let config: UserConfig = toml::from_str(&out).unwrap();
+        assert_eq!(
+            serde_json::to_value(config.tool_rules).unwrap(),
+            json!([entry["rule"]])
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_suggest_propagates_non_directory_cwd_error() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let cwd = file.path().join("child");
+        assert_eq!(
+            cwd.canonicalize().unwrap_err().kind(),
+            std::io::ErrorKind::NotADirectory
+        );
+        let row = ReportRow {
+            cwd: cwd.display().to_string(),
+            ..tool_row("Read", json!({"path":"x"}), 3)
+        };
+        let (_dir, opts) = logged_local_reader(&[row]).await;
+        let err = collect_suggestions(&opts).await.unwrap_err();
+        assert!(
+            err.downcast_ref::<LocalCwdError>()
+                .is_some_and(|cwd| !cwd.is_not_found())
+        );
+    }
+
+    #[test]
+    fn tool_suggest_propagates_locality_timeout() {
+        let mut engine = ToolRuleEngine::from_config(vec![local_reader(None)], None);
+        engine.force_locality_timeout();
+        let rows = [tool_row("Read", json!({"path":"x"}), 2)];
+        let error = with_saturated_blocking_pool(build_tool_suggestions(
+            &rows,
+            ToolRuleAction::Ask,
+            1,
+            &engine,
+        ))
+        .unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn shared_limit_skips_unloadable_tool_candidates() {
+        let raw = format!("{{\"n\":{}1{}}}", "[".repeat(84), "]".repeat(84));
+        let deep: Value = serde_json::from_str(&raw).unwrap();
+        let invalid = tool_candidate("Deep", deep.as_object().unwrap(), ToolRuleAction::Ask);
+        let config = UserConfig {
+            tool_rules: Some(vec![invalid]),
+            ..Default::default()
+        };
+        let rendered = toml::to_string_pretty(&config).expect("fixture must render");
+        assert!(
+            toml::from_str::<UserConfig>(&rendered).is_err(),
+            "fixture must exceed the config reader's capabilities"
+        );
+
+        let input = json!({"n":[3, {"flag":true}]});
+        let (_dir, mut opts) = logged_suggest(&[
+            tool_row("Deep", deep, 4),
+            bash_row("ls", 2, PreToolResult::Ask),
+            tool_row("Inspect", input.clone(), 3),
+        ])
+        .await;
+        opts.limit = 1;
+        let (json_out, _) = suggestion_output(&opts).await.unwrap();
+        let [entry]: [Value; 1] = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(entry["count"], 3);
+        assert_eq!(entry["rule"]["tool"], "Inspect");
+        assert_eq!(
+            entry["rule"]["conditions"],
+            json!([{"type":"Equals","field":"n","value":input["n"]}])
+        );
+
+        opts.json = false;
+        let (out, _) = suggestion_output(&opts).await.unwrap();
+        let cfg: UserConfig = toml::from_str(&out).unwrap();
+        assert!(cfg.bash_rules.is_none());
+        assert_eq!(
+            serde_json::to_value(cfg.tool_rules.unwrap()).unwrap(),
+            json!([entry["rule"]])
+        );
+    }
+
+    fn inspect_suggestion_name() -> String {
+        format!(
+            "suggested-tool-{}",
+            short_hash(r#"["Inspect",{"a":1,"b":false}]"#)
+        )
+    }
+
+    async fn mixed_suggest_log() -> (tempfile::TempDir, SuggestOptions) {
+        let (dir, mut opts) = logged_suggest(&[
+            tool_row("Inspect", json!({"a":2}), 2),
+            tool_row("Other", json!({"a":1}), 2),
+            tool_row("BelowThreshold", json!({"n":3}), 1),
+            bash_row("tail", 2, PreToolResult::Ask),
+            bash_row("head", 2, PreToolResult::Ask),
+        ])
+        .await;
+        let lines = [
+            (r#"{"b":false,"a":1}"#, "passthrough", "plan"),
+            (r#"{"a":1,"b":false}"#, "ask", "review-only"),
+        ]
+        .map(|(args, result, mode)| {
+            log_line(
+                json!({"tool_name":"Inspect","tool_args":args,"result":result,
+            "permission_mode":mode,"cwd":"/","rules_hash":UserConfig::default().effective_hash()}),
+            )
+        });
+        tokio::fs::write(dir.path().join("hooks.log.1"), lines.join("\n"))
+            .await
+            .unwrap();
+        opts.min_count = 2;
+        opts.all_rules = false;
+        (dir, opts)
+    }
+
+    #[tokio::test]
+    async fn mixed_json_preserves_shape_and_tie_order() {
+        let (_dir, opts) = mixed_suggest_log().await;
+        let (out, _) = suggestion_output(&opts).await.unwrap();
+        let rows: Vec<Value> = serde_json::from_str(&out).unwrap();
+        assert_eq!(rows.len(), 5);
+        for (row, cmd) in rows.iter().zip(["head", "tail"]) {
+            assert_eq!(row["observed_commands"], json!([cmd]));
+            assert_eq!(row.as_object().unwrap().len(), 3);
+            assert!(row["rule"].get("tool").is_none());
+        }
+        for (row, (tool, n)) in rows[2..]
+            .iter()
+            .zip([("Inspect", 1), ("Inspect", 2), ("Other", 1)])
+        {
+            assert_eq!(row.as_object().unwrap().len(), 2);
+            assert_eq!(row["count"], 2);
+            assert_eq!(row["rule"]["tool"], tool);
+            assert_eq!(row["rule"]["conditions"][0]["value"], n);
+        }
+        assert_eq!(rows[2]["rule"]["modes"], json!(["plan", "review-only"]));
+        assert_eq!(rows[2]["rule"]["name"], inspect_suggestion_name());
+    }
+
+    #[tokio::test]
+    async fn mixed_toml_loads_both_sections_without_the_warning() {
+        let (_dir, mut opts) = mixed_suggest_log().await;
+        opts.json = false;
+        let (out, err) = suggestion_output(&opts).await.unwrap();
+        let cfg: UserConfig = toml::from_str(&out).unwrap();
+        assert_eq!(cfg.bash_rules.unwrap().len(), 2);
+        assert_eq!(cfg.tool_rules.unwrap().len(), 3);
+        let scope = out
+            .lines()
+            .find_map(|line| line.strip_prefix("# Rule set:"))
+            .unwrap();
+        assert!(!err.is_empty() && !err.contains(scope));
+        assert!(!out.contains(err.trim_end()));
+        opts.json = true;
+        let (_, json_err) = suggestion_output(&opts).await.unwrap();
+        assert!(json_err.contains(err.trim_end()) && json_err.contains(scope));
+    }
+
+    #[tokio::test]
+    async fn redirect_mining_without_targets_emits_empty_toml() {
+        let (_dir, mut opts) = mixed_suggest_log().await;
+        opts.action = Some(SuggestAction::AllowRedirect);
+        opts.json = false;
+        let (out, err) = suggestion_output(&opts).await.unwrap();
+        assert_eq!(
+            toml::from_str::<UserConfig>(&out).unwrap(),
+            UserConfig::default()
+        );
+        assert!(err.is_empty());
+    }
+
+    #[tokio::test]
+    async fn explicit_passthrough_selects_only_deferred_calls() {
+        let (_dir, mut opts) = mixed_suggest_log().await;
+        opts.result = Some(PreToolResult::Passthrough);
+        opts.min_count = 1;
+        let (out, _) = suggestion_output(&opts).await.unwrap();
+        let rows: Vec<Value> = serde_json::from_str(&out).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["count"], 1);
+        assert_eq!(rows[0]["rule"]["modes"], json!(["plan"]));
+        assert_eq!(rows[0]["rule"]["name"], inspect_suggestion_name());
+    }
+
+    #[tokio::test]
+    async fn suggested_tool_actions_match_observed_fields_not_the_whole_call() {
+        let input = json!({"query":{"strict":true},"limit":2});
+        for (result, action, expected) in [
+            (PreToolResult::Ask, None, PreToolResult::Ask),
+            (PreToolResult::Deny, None, PreToolResult::Deny),
+            (
+                PreToolResult::Ask,
+                Some(SuggestAction::Allow),
+                PreToolResult::Allow,
+            ),
+            (
+                PreToolResult::Deny,
+                Some(SuggestAction::Ask),
+                PreToolResult::Ask,
+            ),
+            (
+                PreToolResult::Ask,
+                Some(SuggestAction::Deny),
+                PreToolResult::Deny,
+            ),
+        ] {
+            let row = ReportRow {
+                result,
+                ..tool_row("Inspect", input.clone(), 2)
+            };
+            let (_dir, mut opts) = logged_suggest(&[row]).await;
+            opts.result = Some(result);
+            opts.action = action;
+            let (found, _) = collect_suggestions(&opts).await.unwrap();
+            let [Suggestion::Tool { rule, .. }] = found.as_slice() else {
+                panic!("expected one tool")
+            };
+            let engine = ToolRuleEngine::from_config(vec![rule.clone()], None);
+            for args in [
+                &input,
+                &json!({"query":{"strict":true},"limit":2,"extra":true}),
+            ] {
+                let decision = engine.apply_rules("Inspect", args, "/", None).await;
+                assert!(matches!(
+                    (decision, expected),
+                    (ToolRuleResult::Allowed { .. }, PreToolResult::Allow)
+                        | (ToolRuleResult::Denied { .. }, PreToolResult::Deny)
+                        | (ToolRuleResult::Asked { .. }, PreToolResult::Ask)
+                ));
+            }
+            for args in [
+                json!({"query":{"strict":"true"},"limit":2}),
+                json!({"query":{"strict":true}}),
+            ] {
+                assert_eq!(
+                    engine.apply_rules("Inspect", &args, "/", None).await,
+                    ToolRuleResult::NoMatch
+                );
+            }
+        }
+    }
+
     fn redirect_row(
         command: &str,
         count: u64,
@@ -2197,8 +2756,8 @@ mod tests {
         bash_row_mode(command, count, PreToolResult::Ask, cwd, mode)
     }
 
-    fn exact_ask_suggestions(rows: &[ReportRow], engine: &BashRuleEngine) -> Vec<Suggestion> {
-        build_suggestions(rows, MatchMode::Exact, SuggestAction::Ask, 1, 10, engine)
+    fn exact_ask_suggestions(rows: &[ReportRow], engine: &BashRuleEngine) -> Vec<BashSuggestion> {
+        build_suggestions(rows, MatchMode::Exact, SuggestAction::Ask, 1, engine)
     }
 
     fn bash_row_mode(
@@ -2228,7 +2787,6 @@ mod tests {
             MatchMode::Exact,
             SuggestAction::Ask,
             2,
-            10,
             &empty_engine(),
         );
 
@@ -2256,7 +2814,6 @@ mod tests {
             MatchMode::Prefix,
             SuggestAction::Ask,
             2,
-            10,
             &empty_engine(),
         );
 
@@ -2277,7 +2834,6 @@ mod tests {
             MatchMode::Exact,
             SuggestAction::Ask,
             2,
-            10,
             &empty_engine(),
         );
         assert_eq!(exact[0].rule.pattern, r"^cargo build$");
@@ -2288,7 +2844,6 @@ mod tests {
             MatchMode::Prefix,
             SuggestAction::Ask,
             2,
-            10,
             &empty_engine(),
         );
         assert_eq!(prefix[0].rule.pattern, r"^cargo(\s|$)");
@@ -2298,7 +2853,6 @@ mod tests {
             MatchMode::Fuzzy,
             SuggestAction::Ask,
             2,
-            10,
             &empty_engine(),
         );
         assert_eq!(fuzzy[0].rule.pattern, r"^cargo (build)(\s|$)");
@@ -2332,7 +2886,6 @@ mod tests {
             MatchMode::Prefix,
             SuggestAction::Ask,
             1,
-            10,
             &empty_engine(),
         );
         assert_eq!(
@@ -2352,7 +2905,6 @@ mod tests {
             MatchMode::Prefix,
             SuggestAction::Ask,
             1,
-            10,
             &empty_engine(),
         );
         assert_eq!(suggestions[0].rule.modes, None);
@@ -2380,7 +2932,7 @@ mod tests {
             ),
         ];
         let suggestions =
-            build_suggestions(&rows, MatchMode::Exact, SuggestAction::Ask, 1, 10, &engine);
+            build_suggestions(&rows, MatchMode::Exact, SuggestAction::Ask, 1, &engine);
         assert_eq!(suggestions.len(), 1);
         assert_eq!(suggestions[0].count, 3);
         assert_eq!(
@@ -2390,7 +2942,7 @@ mod tests {
     }
 
     #[test]
-    fn suggest_respects_min_count_and_limit() {
+    fn bash_candidates_respect_min_count() {
         let rows = vec![
             bash_row("a", 5, PreToolResult::Ask),
             bash_row("b", 1, PreToolResult::Ask), // below min_count
@@ -2402,17 +2954,16 @@ mod tests {
             MatchMode::Exact,
             SuggestAction::Ask,
             2,
-            2,
             &empty_engine(),
         );
 
         assert_eq!(
-            suggestions.len(),
-            2,
-            "min_count drops 'b', limit keeps top 2"
+            suggestions
+                .iter()
+                .map(|s| s.rule.pattern.as_str())
+                .collect::<Vec<_>>(),
+            ["^a$", "^c$", "^d$"]
         );
-        assert_eq!(suggestions[0].observed_commands, vec!["a".to_string()]);
-        assert_eq!(suggestions[1].observed_commands, vec!["c".to_string()]);
     }
 
     #[test]
@@ -2456,7 +3007,6 @@ mod tests {
             MatchMode::Exact,
             SuggestAction::Ask,
             2,
-            10,
             &empty_engine(),
         );
         let config = UserConfig {
@@ -2620,7 +3170,6 @@ mod tests {
             MatchMode::Exact,
             SuggestAction::Allow,
             2,
-            10,
             &empty_engine(),
         );
 
@@ -2659,7 +3208,6 @@ mod tests {
             MatchMode::Exact,
             SuggestAction::Ask,
             1,
-            10,
             &empty_engine(),
         );
 
@@ -2694,7 +3242,6 @@ mod tests {
             MatchMode::Exact,
             SuggestAction::Ask,
             2,
-            10,
             &empty_engine(),
         );
 
@@ -2714,7 +3261,6 @@ mod tests {
             MatchMode::Exact,
             SuggestAction::Ask,
             2,
-            10,
             &empty_engine(),
         );
 
@@ -2737,7 +3283,6 @@ mod tests {
             MatchMode::Prefix,
             SuggestAction::Ask,
             2,
-            10,
             &empty_engine(),
         );
 
@@ -2759,7 +3304,6 @@ mod tests {
             MatchMode::Fuzzy,
             SuggestAction::Ask,
             2,
-            10,
             &empty_engine(),
         );
 
@@ -2796,15 +3340,14 @@ mod tests {
             MatchMode::Fuzzy,
             SuggestAction::Ask,
             2,
-            10,
             &empty_engine(),
         );
 
-        let patterns: Vec<&str> = suggestions
+        let patterns: BTreeSet<_> = suggestions
             .iter()
-            .map(|suggestion| suggestion.rule.pattern.as_str())
+            .map(|s| s.rule.pattern.as_str())
             .collect();
-        assert_eq!(patterns, vec![r"^ls(\s|$)", r"^cat(\s|$)"]);
+        assert_eq!(patterns, BTreeSet::from([r"^ls(\s|$)", r"^cat(\s|$)"]));
     }
 
     #[test]
@@ -2820,7 +3363,6 @@ mod tests {
             MatchMode::Fuzzy,
             SuggestAction::Ask,
             2,
-            10,
             &empty_engine(),
         );
 
@@ -2838,44 +3380,38 @@ mod tests {
     async fn collect_suggestions_loads_alias_policy_from_real_config() {
         // A helper-only test would still pass if the production loader stopped threading alias
         // policy into splitting, so this uses both the installed config and recorded hook logs.
-        let config_guard = setup_isolated_xdg_config();
-        let config_dir = config_guard.path().join("moriarty");
-        tokio::fs::create_dir_all(&config_dir).await.unwrap();
-        tokio::fs::write(
-            config_dir.join("tool_rules.toml"),
+        let rows = [
+            PATH_ALIAS_COMMAND,
+            "P='/work/project'; echo $P/file",
+            "Q=/work/project; rg x $Q/file",
+            "Q=/work/project; echo $(pwd)",
+        ]
+        .map(|cmd| bash_row_in(cmd, 1, PreToolResult::Ask, "/work/project"));
+        let (dir, opts) = logged_suggest(&rows).await;
+        install_policy(
+            dir.path(),
             "bash_path_aliases = [\"P\"]\nbash_path_aliases_deny_unconfigured = true\n",
         )
-        .await
-        .unwrap();
-        let log_dir = tempfile::tempdir().unwrap();
-        write_bash_log(
-            log_dir.path(),
-            &[
-                (PATH_ALIAS_COMMAND, "/work/project"),
-                ("P='/work/project'; echo $P/file", "/work/project"),
-                ("Q=/work/project; rg x $Q/file", "/work/project"),
-                ("Q=/work/project; echo $(pwd)", "/work/project"),
-            ],
-        )
         .await;
-
-        let (suggestions, _) = collect_suggestions(&suggest_options(log_dir.path().to_path_buf()))
-            .await
-            .unwrap();
+        let (suggestions, _) = collect_suggestions(&opts).await.unwrap();
         assert_eq!(suggestions.len(), 2);
-        let patterns = suggestions
-            .iter()
-            .map(|suggestion| suggestion.rule.pattern.as_str())
-            .collect::<BTreeSet<_>>();
+        let mut patterns = BTreeSet::new();
+        for entry in suggestions {
+            let Suggestion::Bash(s) = entry else {
+                panic!("expected Bash")
+            };
+            assert!(matches!(s.rule.action, BashRuleAction::Ask));
+            assert_eq!(s.count, 1);
+            assert_eq!(s.observed_commands, [PATH_ALIAS_COMMAND]);
+            patterns.insert(s.rule.pattern);
+        }
         assert_eq!(
             patterns,
-            BTreeSet::from([r"^head \-5$", r"^rg needle node_modules/pkg/output\.d\.ts$"])
+            BTreeSet::from([
+                r"^head \-5$".into(),
+                r"^rg needle node_modules/pkg/output\.d\.ts$".into()
+            ])
         );
-        for suggestion in suggestions {
-            assert!(matches!(suggestion.rule.action, BashRuleAction::Ask));
-            assert_eq!(suggestion.count, 1);
-            assert_eq!(suggestion.observed_commands, vec![PATH_ALIAS_COMMAND]);
-        }
     }
 
     #[test]
@@ -2891,7 +3427,6 @@ mod tests {
             MatchMode::Fuzzy,
             SuggestAction::Ask,
             2,
-            10,
             &empty_engine(),
         );
 
@@ -2961,9 +3496,7 @@ action = { type = "Allow" }
                 SuggestAction::Ask,
                 SuggestAction::Deny,
             ] {
-                assert!(
-                    build_suggestions(&rows, MatchMode::Exact, action, 1, 10, &engine).is_empty()
-                );
+                assert!(build_suggestions(&rows, MatchMode::Exact, action, 1, &engine).is_empty());
             }
             assert!(build_redirect_suggestions(&rows, 1, 10, &engine).is_empty());
         }
@@ -3258,7 +3791,6 @@ action = { type = "Allow" }
                 MatchMode::Exact,
                 SuggestAction::Ask,
                 2,
-                10,
                 &empty_engine()
             )
             .is_empty()
@@ -3266,16 +3798,59 @@ action = { type = "Allow" }
     }
 
     #[tokio::test]
-    async fn suggestion_scope_discloses_cwd_less_history() {
-        let _config_guard = setup_isolated_xdg_config();
-        let log_dir = tempfile::tempdir().unwrap();
-        write_bash_log(log_dir.path(), &[("echo hi", ""), ("echo hi", "")]).await;
+    async fn suggest_selects_outcomes_before_hash_and_cwd_accounting() {
+        let _guard = setup_isolated_xdg_config();
+        let logs = tempfile::tempdir().unwrap();
+        let mut lines = Vec::new();
+        for (tool, result, count) in [
+            ("Bash", "ask", 1),
+            ("Bash", "passthrough", 2),
+            ("Read", "ask", 3),
+            ("Read", "passthrough", 4),
+            ("Read", "deny", 5),
+        ] {
+            for hash in ["wanted", "other"] {
+                let line = log_line(
+                    json!({"tool_name":tool,"tool_args":r#"{"command":"echo hi"}"#,"result":result,"rules_hash":hash}),
+                );
+                lines.extend(std::iter::repeat_n(line, count));
+            }
+        }
+        tokio::fs::write(logs.path().join("hooks.log"), lines.join("\n"))
+            .await
+            .unwrap();
+        let mut opts = suggest_options(logs.path().into());
+        opts.all_rules = false;
+        opts.rules_hash = Some("wanted".into());
+        for (result, count) in [
+            (None, 8),
+            (Some(PreToolResult::Ask), 4),
+            (Some(PreToolResult::Passthrough), 6),
+        ] {
+            opts.result = result;
+            let (rules, scope) = collect_suggestions(&opts).await.unwrap();
+            assert!(rules.is_empty());
+            assert!(
+                scope.contains(&format!("skipped {count} record(s) from other rule sets")),
+                "{scope}"
+            );
+            assert!(
+                scope.contains(&format!(
+                    "Skipped {count} historical record(s) without a recorded cwd"
+                )),
+                "{scope}"
+            );
+        }
+    }
 
-        let mut opts = suggest_options(log_dir.path().into());
+    #[tokio::test]
+    async fn suggestion_scope_discloses_cwd_less_history() {
+        let (_dir, mut opts) =
+            logged_suggest(&[bash_row_in("echo hi", 2, PreToolResult::Ask, "")]).await;
         opts.action = Some(SuggestAction::AllowRedirect);
         let (suggestions, scope) = collect_suggestions(&opts).await.unwrap();
         assert!(suggestions.is_empty());
-        assert!(scope.contains("Skipped 2 historical record(s) without a recorded cwd."));
+        assert!(scope.contains("Skipped 2 historical record(s) without a recorded cwd"));
         assert!(scope.contains("apply in every project"));
     }
 
@@ -3353,19 +3928,12 @@ action = { type = "Allow" }
         let rows = vec![bash_row("echo hi > output.txt", 5, PreToolResult::Ask)];
 
         for action in [SuggestAction::Ask, SuggestAction::Deny] {
-            let suggestions = build_suggestions(&rows, MatchMode::Exact, action, 1, 10, &engine);
+            let suggestions = build_suggestions(&rows, MatchMode::Exact, action, 1, &engine);
             assert_eq!(suggestions.len(), 1, "action {action:?}");
         }
         assert!(
-            build_suggestions(
-                &rows,
-                MatchMode::Exact,
-                SuggestAction::Allow,
-                1,
-                10,
-                &engine,
-            )
-            .is_empty()
+            build_suggestions(&rows, MatchMode::Exact, SuggestAction::Allow, 1, &engine,)
+                .is_empty()
         );
     }
 
@@ -3384,35 +3952,20 @@ action = { type = "Allow" }
         );
     }
 
-    #[tokio::test]
-    async fn suggest_with_active_config_filters_already_allowed_leaves() {
-        // Uses --all-rules to skip the record-hash filter so the test doesn't need to match
-        // the config's effective hash, while still exercising the engine-loading codepath.
-        let _config_guard = setup_isolated_xdg_config();
-        let moriarty_dir = PathBuf::from(env::var("XDG_CONFIG_HOME").unwrap()).join("moriarty");
-        tokio::fs::create_dir_all(&moriarty_dir).await.unwrap();
-        tokio::fs::write(
-            moriarty_dir.join("tool_rules.toml"),
-            r#"[[bash_rules]]
+    const ALLOW_HEAD: &str = r#"[[bash_rules]]
 name = "allow-head"
 pattern = "^head($|\\s)"
 action = { type = "Allow" }
-"#,
-        )
-        .await
-        .unwrap();
+"#;
 
-        let log_dir = tempfile::tempdir().unwrap();
-        write_bash_log(
-            log_dir.path(),
-            &[
-                ("head -5 Cargo.toml", "/tmp"),
-                ("tail -20 Cargo.toml", "/tmp"),
-            ],
-        )
+    #[tokio::test]
+    async fn suggest_with_active_config_filters_already_allowed_leaves() {
+        let (dir, opts) = logged_suggest(&[
+            bash_row("head -5 Cargo.toml", 1, PreToolResult::Ask),
+            bash_row("tail -20 Cargo.toml", 1, PreToolResult::Ask),
+        ])
         .await;
-
-        let opts = suggest_options(log_dir.path().to_path_buf());
+        install_policy(dir.path(), ALLOW_HEAD).await;
         let (suggestions, _scope) = collect_suggestions(&opts).await.unwrap();
 
         assert_eq!(
@@ -3420,36 +3973,14 @@ action = { type = "Allow" }
             1,
             "already-allowed head must be filtered"
         );
-        assert!(
-            suggestions[0].rule.pattern.contains("tail"),
-            "only tail should survive the filter"
-        );
-        assert!(
-            suggestions.iter().all(|s| !s.rule.pattern.contains("head")),
-            "no head suggestion should appear"
-        );
+        assert!(matches!(&suggestions[0], Suggestion::Bash(s) if s.rule.pattern.contains("tail")));
     }
 
     #[tokio::test]
     async fn suggest_empty_when_all_leaves_are_already_allowed() {
-        let _config_guard = setup_isolated_xdg_config();
-        let moriarty_dir = PathBuf::from(env::var("XDG_CONFIG_HOME").unwrap()).join("moriarty");
-        tokio::fs::create_dir_all(&moriarty_dir).await.unwrap();
-        tokio::fs::write(
-            moriarty_dir.join("tool_rules.toml"),
-            r#"[[bash_rules]]
-name = "allow-head"
-pattern = "^head($|\\s)"
-action = { type = "Allow" }
-"#,
-        )
-        .await
-        .unwrap();
-
-        let log_dir = tempfile::tempdir().unwrap();
-        write_bash_log(log_dir.path(), &[("head -5 Cargo.toml", "/tmp")]).await;
-
-        let opts = suggest_options(log_dir.path().to_path_buf());
+        let (dir, opts) =
+            logged_suggest(&[bash_row("head -5 Cargo.toml", 1, PreToolResult::Ask)]).await;
+        install_policy(dir.path(), ALLOW_HEAD).await;
         let (suggestions, _scope) = collect_suggestions(&opts).await.unwrap();
 
         assert!(

@@ -63,7 +63,8 @@ cargo run -- rules schema                 # print a canonical example tool_rules
 cargo run -- rules starter                # paste-ready allow-rules for common read-only commands
 cargo run -- rules report --timezone utc  # daily counts and percentages for completed hook outcomes
 cargo run -- rules report --directories --current-rules  # directory totals for the active rule set
-cargo run -- rules suggest --result ask   # propose anchored rules from frequently-prompted commands (hook logs)
+cargo run -- rules suggest               # propose Bash and tool rules from recorded calls
+cargo run -- rules suggest --result passthrough --json  # inspect repeated calls the hook deferred
 cargo run -- rules replay --result allow  # check a candidate config keeps every prior auto-approval
 
 # Preview how the hook splits and decides a (compound) Bash command
