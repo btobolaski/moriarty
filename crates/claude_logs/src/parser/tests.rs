@@ -665,6 +665,19 @@ fn test_api_request_without_safeguards_round_trips() {
 }
 
 #[test]
+fn test_api_request_with_thread_round_trips() {
+    for thread in [
+        serde_json::json!({"type": "create"}),
+        serde_json::json!({"type": "continue", "previous_message_id": "msg_011Ci6MWxb7FRbHN891zXMuP"}),
+    ] {
+        let mut json = api_request_json();
+        json["thread"] = thread;
+        json["echoWireToolInputs"] = serde_json::json!(true);
+        assert_log_line_round_trips(json);
+    }
+}
+
+#[test]
 fn test_parse_fork_context_ref_log_line() {
     let json = serde_json::json!({
         "type": "fork-context-ref",
@@ -1610,6 +1623,16 @@ fn test_parse_assistant_with_web_fetch_and_context_management() {
 }
 
 #[test]
+fn test_parse_assistant_with_2_1_332_fields() {
+    let assistant = parse_assistant_log_line(assistant_log_line_json(serde_json::json!({
+        "madeBy": "model",
+        "staysIfReplyIsCut": true
+    })));
+    assert_eq!(assistant.made_by, Some(MadeBy::Model));
+    assert_eq!(assistant.stays_if_reply_is_cut, Some(true));
+}
+
+#[test]
 fn test_parse_assistant_with_request_transformations_and_advisor_metadata() {
     let assistant = parse_assistant_log_line(assistant_log_line_json(serde_json::json!({
         "message": {"input_transformations": []},
@@ -2186,12 +2209,8 @@ fn test_parse_stop_hook_summary() {
     }
 }
 
-// `hookAdditionalContext` (Claude Code 2.1.170+) has only ever been observed empty; the
-// empty array parses, and a populated element must break parsing (the `()` element type
-// only accepts JSON null) so an unmodeled real payload surfaces as a partial failure.
-#[test]
-fn test_parse_stop_hook_summary_with_hook_additional_context() {
-    let base = serde_json::json!({
+fn stop_hook_summary_json() -> serde_json::Value {
+    serde_json::json!({
         "parentUuid": "5445927e-82b0-4164-91f3-782fafd2a49e",
         "isSidechain": false,
         "userType": "external",
@@ -2205,6 +2224,7 @@ fn test_parse_stop_hook_summary_with_hook_additional_context() {
         "hookInfos": [{"command": "moriarty hooks exec", "durationMs": 24}],
         "hookErrors": [],
         "hookAdditionalContext": [],
+        "failedHookErrorIndexes": [],
         "preventedContinuation": false,
         "stopReason": "",
         "hasOutput": true,
@@ -2212,13 +2232,21 @@ fn test_parse_stop_hook_summary_with_hook_additional_context() {
         "timestamp": "2026-06-09T19:32:49.551Z",
         "uuid": "abc0350d-cc85-4624-ac9d-99dae25063a6",
         "toolUseID": "a311cdc8-d81f-42c0-b3e3-a481280f607a"
-    });
+    })
+}
 
+// `hookAdditionalContext` (Claude Code 2.1.170+) has only ever been observed empty; the
+// empty array parses, and a populated element must break parsing (the `()` element type
+// only accepts JSON null) so an unmodeled real payload surfaces as a partial failure.
+#[test]
+fn test_parse_stop_hook_summary_with_hook_additional_context() {
+    let base = stop_hook_summary_json();
     match serde_json::from_value::<LogLine>(base.clone())
         .expect("Failed to parse stop_hook_summary with empty hookAdditionalContext")
     {
         LogLine::System(SystemLogLine::StopHookSummary(summary)) => {
             assert_eq!(summary.hook_additional_context, Some(vec![]));
+            assert_eq!(summary.failed_hook_error_indexes, Some(vec![]));
         }
         _ => panic!("Expected System(StopHookSummary) variant"),
     }
@@ -2236,28 +2264,8 @@ fn test_parse_stop_hook_summary_with_hook_additional_context() {
 
 #[test]
 fn test_parse_stop_hook_summary_rejects_unknown_fields() {
-    let json = serde_json::json!({
-        "parentUuid": "5445927e-82b0-4164-91f3-782fafd2a49e",
-        "isSidechain": false,
-        "userType": "external",
-        "cwd": "/home/brendan/src/moriarty",
-        "sessionId": "1a55057c-6af4-4c76-83a1-70b738990294",
-        "version": "2.0.42",
-        "gitBranch": "main",
-        "type": "system",
-        "subtype": "stop_hook_summary",
-        "hookCount": 1,
-        "hookInfos": [{"command": "moriarty hooks exec"}],
-        "hookErrors": [],
-        "preventedContinuation": false,
-        "stopReason": "",
-        "hasOutput": false,
-        "level": "suggestion",
-        "timestamp": "2025-11-18T05:27:44.883Z",
-        "uuid": "35c84fed-bf99-42dc-a7bb-eae460cd23ab",
-        "toolUseID": "8f3746a9-caa9-4d2d-8e6e-e7a7b005d5d4",
-        "unknownField": "should be rejected"
-    });
+    let mut json = stop_hook_summary_json();
+    json["unknownField"] = serde_json::json!("should be rejected");
 
     let err_msg = serde_json::from_value::<LogLine>(json)
         .expect_err("Should reject unknown fields due to deny_unknown_fields")
@@ -5968,6 +5976,31 @@ fn test_parse_user_log_line_with_prompt_source() {
 }
 
 #[test]
+fn test_parse_user_log_line_with_2_1_332_fields() {
+    let json = user_log_line_json(serde_json::json!({
+        "rowSource": "harness",
+        "turnPromptId": "13c8929d-0b59-48bb-b366-061693e0aa7e",
+        "mcpCallNotReadOnly": "no_hint",
+        "sentAtMs": 1797468021934_u64,
+        "hookText": true,
+        "hookTextLead": "hook output follows"
+    }));
+    let line: UserLogLine = serde_json::from_value(json).unwrap();
+    assert_eq!(line.sent_at_ms, Some(1797468021934));
+    assert_eq!(line.hook_text, Some(true));
+    assert_eq!(line.hook_text_lead.as_deref(), Some("hook output follows"));
+    assert_eq!(line.row_source, Some(RowSource::Harness));
+    assert_eq!(
+        line.mcp_call_not_read_only,
+        Some(McpCallNotReadOnly::NoHint)
+    );
+    assert_eq!(
+        line.turn_prompt_id,
+        Some(Uuid::parse_str("13c8929d-0b59-48bb-b366-061693e0aa7e").unwrap())
+    );
+}
+
+#[test]
 fn test_parse_user_log_line_with_tool_denial_kind() {
     // Claude Code 2.1.201 added toolDenialKind on the user turn carrying a denied tool's error
     // result (here a Bash `cd` blocked by a permission rule).
@@ -6300,13 +6333,16 @@ fn collected_git_status_json() -> serde_json::Value {
     })
 }
 
-fn parse_collected_git_state(visibility: serde_json::Value) -> Box<CollectedGitState> {
+fn parse_collected_git_state(
+    status: serde_json::Value,
+    visibility: serde_json::Value,
+) -> Box<CollectedGitState> {
     let git_state = parse_classifier_git_state(serde_json::json!({
         "cwd": "/repo",
         "root": "/repo",
         "branch": "HEAD",
         "default_branch": null,
-        "status": collected_git_status_json(),
+        "status": status,
         "visibility": visibility
     }));
     let ClassifierGitState::Collected(collected) = git_state else {
@@ -6317,20 +6353,23 @@ fn parse_collected_git_state(visibility: serde_json::Value) -> Box<CollectedGitS
 
 #[test]
 fn test_parse_user_log_line_with_server_classifier_context() {
-    let collected = parse_collected_git_state(serde_json::json!({
-        "origin": {"host": "github.com", "remote": "github.com/org/repo", "visibility": "private"},
-        "push_remote": "github.com/org/repo",
-        "remotes": [{
-            "name": "origin",
-            "host": "github.com",
-            "remote": "github.com/org/repo",
-            "visibility": "private"
-        }],
-        "visibility_cache": [
-            {"host": "github.com", "remote": "github.com/org/repo", "visibility": "private"}
-        ]
-    }));
-    assert_eq!(collected.status.counts.untracked, None);
+    let collected = parse_collected_git_state(
+        collected_git_status_json(),
+        serde_json::json!({
+            "origin": {"host": "github.com", "remote": "github.com/org/repo", "visibility": "private"},
+            "push_remote": "github.com/org/repo",
+            "remotes": [{
+                "name": "origin",
+                "host": "github.com",
+                "remote": "github.com/org/repo",
+                "visibility": "private"
+            }],
+            "visibility_cache": [
+                {"host": "github.com", "remote": "github.com/org/repo", "visibility": "private"}
+            ]
+        }),
+    );
+    assert_eq!(collected.status.unwrap().counts.untracked, None);
     assert_eq!(collected.visibility.remotes[0].name, "origin");
 }
 
@@ -6338,13 +6377,24 @@ fn test_parse_user_log_line_with_server_classifier_context() {
 fn test_parse_server_classifier_context_with_null_origin() {
     // Observed in a repository with no remotes: `push_remote` still names the default remote
     // even though nothing backs it.
-    let collected = parse_collected_git_state(serde_json::json!({
+    let collected = parse_collected_git_state(collected_git_status_json(), no_remotes_json());
+    assert_eq!(collected.visibility.origin, None);
+}
+
+#[test]
+fn test_parse_server_classifier_context_with_null_status() {
+    // Observed in Claude Code 2.1.332 for a jj workspace on a detached `HEAD`.
+    let collected = parse_collected_git_state(serde_json::Value::Null, no_remotes_json());
+    assert_eq!(collected.status, None);
+}
+
+fn no_remotes_json() -> serde_json::Value {
+    serde_json::json!({
         "origin": null,
         "push_remote": "origin",
         "remotes": [],
         "visibility_cache": []
-    }));
-    assert_eq!(collected.visibility.origin, None);
+    })
 }
 
 fn pending_git_state_json(status: serde_json::Value) -> serde_json::Value {
@@ -10506,6 +10556,7 @@ fn test_parse_attachment_queued_command_with_origin() {
             body: None,
             handback: None,
             run_id: None,
+            task_kind: None,
         })
     );
     assert_eq!(
@@ -10570,6 +10621,20 @@ fn test_parse_attachment_queued_command_with_human_turn() {
     assert_eq!(cmd.human_turn, Some(true));
 }
 
+#[test]
+fn test_parse_attachment_queued_command_with_row_source() {
+    let json = attachment_line_json(serde_json::json!({
+        "type": "queued_command",
+        "prompt": "queued while busy",
+        "commandMode": "prompt",
+        "rowSource": "local"
+    }));
+    let AttachmentData::QueuedCommand(cmd) = parse_attachment(json) else {
+        panic!("Expected QueuedCommand");
+    };
+    assert_eq!(cmd.row_source, Some(RowSource::Local));
+}
+
 // A Claude Code subagent hand-back, queued as a peer message rendered into a system reminder.
 // `name` (the sender's agent type) was added in 2.1.296.
 #[test]
@@ -10604,6 +10669,7 @@ fn test_parse_attachment_queued_command_peer_handback() {
                 body: Some("report".to_string()),
                 handback: Some(true),
                 run_id: None,
+                task_kind: None,
             }),
             Some(true),
             Some("1d87a9185b328afe")
@@ -11500,6 +11566,7 @@ fn test_parse_user_log_line_task_notification_metadata() {
                 body: None,
                 handback: None,
                 run_id: None,
+                task_kind: None,
             }),
             Some(TurnPosition {
                 prompt_index: 0,
@@ -11523,6 +11590,18 @@ fn test_parse_user_log_line_task_notification_run_id() {
     assert_eq!(
         line.origin.and_then(|origin| origin.run_id),
         Some(RunId("0mv8m4wds-0b27a2b7".to_string()))
+    );
+}
+
+#[test]
+fn test_parse_user_log_line_task_notification_task_kind() {
+    let json = user_log_line_json(serde_json::json!({
+        "origin": {"kind": "task-notification", "taskKind": "mcp-task"}
+    }));
+    let line: UserLogLine = serde_json::from_value(json).unwrap();
+    assert_eq!(
+        line.origin.and_then(|origin| origin.task_kind),
+        Some(TaskKind::McpTask)
     );
 }
 

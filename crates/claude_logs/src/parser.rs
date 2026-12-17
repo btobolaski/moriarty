@@ -654,6 +654,24 @@ pub struct ApiRequest {
     pub tail: Vec<ContentHash>,
     pub cache_control: Vec<CacheControlMarker>,
     pub request_digest: ContentHash,
+    /// Absent before Claude Code 2.1.332.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread: Option<RequestThread>,
+    /// Meaning not documented upstream; only observed `true`. Absent before Claude Code 2.1.332.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub echo_wire_tool_inputs: Option<bool>,
+}
+
+/// Whether the request starts a new server-side thread or continues one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
+pub enum RequestThread {
+    Create,
+    /// `previous_message_id` is the API message id (`msg_…`) of the prior response.
+    Continue {
+        previous_message_id: String,
+    },
 }
 
 /// Wire keys are snake_case for the same reason as [`RequestShape`].
@@ -2062,6 +2080,40 @@ pub struct QueuedCommand {
     /// The background task run a `task-notification` command reports on, matching
     /// [`MessageOrigin::run_id`]. Added in Claude Code 2.1.296+.
     pub run_id: Option<RunId>,
+    /// Observed in Claude Code 2.1.332+.
+    pub row_source: Option<RowSource>,
+}
+
+/// Which component wrote a user or queued-command row. A strict enum so a new source surfaces as
+/// a parse error. Added in Claude Code 2.1.332+.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowSource {
+    /// Rows Claude Code injects itself, e.g. local-command caveats.
+    Harness,
+    /// Rows from local input, e.g. `!` bash-mode output.
+    Local,
+    /// Rows a hook queued, e.g. task notifications.
+    Hook,
+    /// Rows replayed into a transcript, e.g. a subagent's opening prompt.
+    Recorded,
+}
+
+/// Why Claude Code did not treat an MCP call as read-only. A strict enum so a new reason surfaces
+/// as a parse error. Added in Claude Code 2.1.332+.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpCallNotReadOnly {
+    /// The tool does not declare a `readOnlyHint` annotation.
+    NoHint,
+}
+
+/// What produced an assistant turn. A strict enum so a new producer surfaces as a parse error.
+/// Added in Claude Code 2.1.332+.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MadeBy {
+    Model,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -2404,6 +2456,9 @@ pub struct StopHookSummary {
     pub hook_count: usize,
     pub hook_infos: Vec<HookInfo>,
     pub hook_errors: Vec<HookError>,
+    /// Only ever observed as an empty array. The `()` element type rejects a populated payload for
+    /// the same reason as `hook_additional_context`. Added in Claude Code 2.1.332+.
+    pub failed_hook_error_indexes: Option<Vec<()>>,
     /// Only ever observed as an empty array, and absent before Claude Code 2.1.170. The
     /// element type is `()` (which only deserializes from JSON null) so a future populated
     /// payload fails to parse, surfacing as a partial-failure warning that forces us to
@@ -3037,9 +3092,20 @@ pub struct UserLogLine {
     pub prompt_id: Option<Uuid>,
     /// How the prompt was submitted (e.g., "typed"). Added in Claude Code 2.1.170+.
     pub prompt_source: Option<String>,
+    /// Observed in Claude Code 2.1.332+.
+    pub row_source: Option<RowSource>,
+    /// Unix epoch milliseconds when the prompt was sent. Observed in Claude Code 2.1.332+.
+    pub sent_at_ms: Option<u64>,
+    /// Marks a row that carries hook output, such as stop-hook feedback. Observed in Claude Code
+    /// 2.1.332+.
+    pub hook_text: Option<bool>,
+    /// The framing text Claude Code puts before the hook output. Observed in Claude Code 2.1.332+.
+    pub hook_text_lead: Option<String>,
     /// Whether the turn originated from a human or another source; preserved because strict
     /// deserialization would otherwise discard the entire conversation record. Added in 2.1.278+.
     pub turn_origin: Option<String>,
+    /// `promptId` of the prompt that started this turn. Observed in Claude Code 2.1.332+.
+    pub turn_prompt_id: Option<Uuid>,
     /// Where this turn sits in the session's prompt/turn sequence. Added in Claude Code 2.1.285+.
     pub turn_position: Option<TurnPosition>,
     /// The scheduled task that produced this turn. Present only on scheduled turns. Observed in
@@ -3063,6 +3129,8 @@ pub struct UserLogLine {
     /// Present only on user turns that deliver an MCP tool result; absent on ordinary turns and on
     /// built-in (non-MCP) tool results, hence `Option`. Added in Claude Code 2.1.158+.
     pub mcp_meta: Option<McpMeta>,
+    /// Present only on MCP tool results. Observed in Claude Code 2.1.332+.
+    pub mcp_call_not_read_only: Option<McpCallNotReadOnly>,
     /// Why the tool call this turn responds to produced no normal result (a denial or an
     /// interruption); present only on the user turn carrying that call's error `tool_result`,
     /// absent otherwise, hence `Option`. Added in Claude Code 2.1.201+.
@@ -3174,7 +3242,8 @@ pub struct CollectedGitState {
     pub root: String,
     pub branch: String,
     pub default_branch: Option<String>,
-    pub status: ClassifierGitStatus,
+    /// Observed `null` in Claude Code 2.1.332 for a jj workspace on a detached `HEAD`.
+    pub status: Option<ClassifierGitStatus>,
     pub visibility: ClassifierGitVisibility,
 }
 
@@ -3332,6 +3401,17 @@ pub struct MessageOrigin {
     /// The background task run that a `task-notification` origin reports on. Added in Claude Code
     /// 2.1.296+.
     pub run_id: Option<RunId>,
+    /// The kind of background task a `task-notification` origin reports on. Added in Claude Code
+    /// 2.1.332+.
+    pub task_kind: Option<TaskKind>,
+}
+
+/// Strict so a new task kind surfaces as a parse error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TaskKind {
+    /// A background MCP tool call.
+    McpTask,
 }
 
 /// Why a tool call produced no normal result: one of several denials, or (despite the wire name)
@@ -3605,6 +3685,11 @@ pub struct AssistantLogLine {
     /// reports the raised level too). Null whenever the turn ran at the session level. Added in
     /// Claude Code 2.1.270+.
     pub per_turn_effort: Option<ReasoningEffort>,
+    /// Observed in Claude Code 2.1.332+.
+    pub made_by: Option<MadeBy>,
+    /// Whether this block is kept if the rest of the reply is cut off. Observed in Claude Code
+    /// 2.1.332+.
+    pub stays_if_reply_is_cut: Option<bool>,
     pub session_kind: Option<SessionKind>,
     /// 0-based position of this line's content block within the API response it came from: Claude
     /// Code logs one assistant line per content block, so the lines sharing a `request_id` are
