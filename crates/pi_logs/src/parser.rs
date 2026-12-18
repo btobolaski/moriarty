@@ -1211,6 +1211,8 @@ pub enum Provider {
     #[serde(rename = "faux")]
     Faux,
     H2,
+    #[serde(rename = "openai-blue")]
+    OpenAiBlue,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

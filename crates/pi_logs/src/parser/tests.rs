@@ -911,63 +911,58 @@ fn compatibility_smoke_set_parses_through_entry_point() {
 }
 
 #[test]
-fn model_change_optional_parent() {
-    let line = parse(model_change_json(None, "anthropic", "claude-sonnet-4-5"));
+fn provider_wire_names_round_trip() {
+    let cases = [
+        ("anthropic", Provider::Anthropic),
+        ("openai", Provider::OpenAi),
+        ("openai-codex", Provider::OpenAiCodex),
+        ("openrouter", Provider::OpenRouter),
+        ("faux", Provider::Faux),
+        ("h2", Provider::H2),
+        ("openai-blue", Provider::OpenAiBlue),
+    ];
 
-    match line {
-        PiLogLine::ModelChange(model_change) => {
-            assert_eq!(model_change.parent_id, None);
-            assert_eq!(model_change.provider, Provider::Anthropic);
-        }
-        other => panic!("expected ModelChange, got {other:?}"),
+    for (wire_provider, expected_provider) in cases {
+        assert_eq!(
+            serde_json::from_value::<Provider>(json!(wire_provider)).unwrap(),
+            expected_provider
+        );
+        assert_eq!(
+            serde_json::to_value(expected_provider).unwrap(),
+            json!(wire_provider)
+        );
     }
 }
 
 #[test]
-fn model_change_with_parent() {
-    let line = parse(model_change_json(Some("session-root"), "openai", "gpt-5.4"));
-
-    match line {
-        PiLogLine::ModelChange(model_change) => {
-            assert_eq!(model_change.parent_id.as_deref(), Some("session-root"));
-            assert_eq!(model_change.provider, Provider::OpenAi);
-        }
-        other => panic!("expected ModelChange, got {other:?}"),
-    }
-}
-
-#[test]
-fn model_change_with_openrouter() {
-    let line = parse(model_change_json(
+fn model_change_with_openai_blue() {
+    let PiLogLine::ModelChange(model_change) = parse(model_change_json(
         Some("session-root"),
-        "openrouter",
-        "openai/gpt-5.4",
-    ));
+        "openai-blue",
+        "gpt-6-sol",
+    )) else {
+        panic!("expected ModelChange");
+    };
 
-    match line {
-        PiLogLine::ModelChange(model_change) => {
-            assert_eq!(model_change.parent_id.as_deref(), Some("session-root"));
-            assert_eq!(model_change.provider, Provider::OpenRouter);
-        }
-        other => panic!("expected ModelChange, got {other:?}"),
-    }
+    assert_eq!(model_change.provider, Provider::OpenAiBlue);
+    assert_eq!(model_change.model_id, "gpt-6-sol");
+    assert_eq!(model_change.parent_id.as_deref(), Some("session-root"));
 }
 
 #[test]
-fn model_change_with_openai_codex() {
-    let line = parse(model_change_json(
-        Some("session-root"),
-        "openai-codex",
-        "gpt-5.5",
-    ));
+fn model_change_accepts_missing_or_null_parent_id() {
+    let null_parent_id = model_change_json(None, "anthropic", "claude-sonnet-4-5");
+    let mut missing_parent_id = null_parent_id.clone();
+    missing_parent_id
+        .as_object_mut()
+        .unwrap()
+        .remove("parentId");
 
-    match line {
-        PiLogLine::ModelChange(model_change) => {
-            assert_eq!(model_change.parent_id.as_deref(), Some("session-root"));
-            assert_eq!(model_change.provider, Provider::OpenAiCodex);
-            assert_eq!(model_change.model_id, "gpt-5.5");
-        }
-        other => panic!("expected ModelChange, got {other:?}"),
+    for line in [missing_parent_id, null_parent_id] {
+        let PiLogLine::ModelChange(model_change) = parse(line) else {
+            panic!("expected ModelChange");
+        };
+        assert_eq!(model_change.parent_id, None);
     }
 }
 
@@ -980,38 +975,7 @@ fn provider_order_is_stable() {
     assert!(Provider::OpenAiCodex < Provider::OpenRouter);
     assert!(Provider::OpenRouter < Provider::Faux);
     assert!(Provider::Faux < Provider::H2);
-}
-
-#[test]
-fn model_change_with_faux() {
-    let line = parse(model_change_json(Some("session-root"), "faux", "faux-1"));
-
-    match line {
-        PiLogLine::ModelChange(model_change) => {
-            assert_eq!(model_change.parent_id.as_deref(), Some("session-root"));
-            assert_eq!(model_change.provider, Provider::Faux);
-            assert_eq!(model_change.model_id, "faux-1");
-        }
-        other => panic!("expected ModelChange, got {other:?}"),
-    }
-}
-
-#[test]
-fn model_change_with_h2() {
-    let line = parse(model_change_json(
-        Some("session-root"),
-        "h2",
-        "models/gm-openai-direct",
-    ));
-
-    match line {
-        PiLogLine::ModelChange(model_change) => {
-            assert_eq!(model_change.parent_id.as_deref(), Some("session-root"));
-            assert_eq!(model_change.provider, Provider::H2);
-            assert_eq!(model_change.model_id, "models/gm-openai-direct");
-        }
-        other => panic!("expected ModelChange, got {other:?}"),
-    }
+    assert!(Provider::H2 < Provider::OpenAiBlue);
 }
 
 #[test]
@@ -1026,18 +990,6 @@ fn model_change_rejects_unknown_provider() {
         msg.contains("unknown variant `unknown-provider`") || msg.contains("unknown-provider"),
         "expected rejection of unknown provider, got: {msg}"
     );
-}
-
-#[test]
-fn model_change_asserts_model_id() {
-    let line = parse(model_change_json(None, "anthropic", "claude-sonnet-4-5"));
-
-    match line {
-        PiLogLine::ModelChange(model_change) => {
-            assert_eq!(model_change.model_id, "claude-sonnet-4-5");
-        }
-        other => panic!("expected ModelChange, got {other:?}"),
-    }
 }
 
 #[test]

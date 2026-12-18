@@ -122,6 +122,7 @@ fn provider_label(provider: Provider) -> &'static str {
         Provider::OpenRouter => "OpenRouter",
         Provider::Faux => "Faux",
         Provider::H2 => "H2",
+        Provider::OpenAiBlue => "OpenAI Blue",
     }
 }
 
@@ -895,21 +896,26 @@ mod tests {
     fn same_model_name_across_providers_merges_into_one_model_row() {
         let daily_costs = vec![
             costs_on(2025, 10, 23)
-                .with_model(Provider::Anthropic, "claude-sonnet-4-5", 1.0, 2.0, 0.0, 0.0)
-                .with_model(
-                    Provider::OpenRouter,
-                    "claude-sonnet-4-5",
-                    3.0,
-                    4.0,
-                    0.0,
-                    0.0,
-                ),
+                .with_model(Provider::OpenAi, "gpt-6-sol", 1.0, 2.0, 0.0, 0.0)
+                .with_model(Provider::OpenAiBlue, "gpt-6-sol", 3.0, 4.0, 0.0, 0.0),
         ];
 
-        let (_, models) = collect_provider_and_model_aggregates(&daily_costs);
+        let (providers, models) = collect_provider_and_model_aggregates(&daily_costs);
+
+        assert_eq!(providers.len(), 2);
+        assert_eq!(providers[0].0, "OpenAI");
+        assert_eq!(
+            providers[0].1.payload,
+            MetricPayload::Cost(ComponentTotals::new(1.0, 2.0, 0.0, 0.0))
+        );
+        assert_eq!(providers[1].0, "OpenAI Blue");
+        assert_eq!(
+            providers[1].1.payload,
+            MetricPayload::Cost(ComponentTotals::new(3.0, 4.0, 0.0, 0.0))
+        );
 
         assert_eq!(models.len(), 1);
-        assert_eq!(models[0].0, "claude-sonnet-4-5");
+        assert_eq!(models[0].0, "gpt-6-sol");
         assert_eq!(
             models[0].1.payload,
             MetricPayload::Cost(ComponentTotals::new(4.0, 6.0, 0.0, 0.0))
